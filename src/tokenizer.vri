@@ -144,20 +144,22 @@ end.
 
 func encodePrompt:
     in
-        tokBase:    int
-        tokMeta:    ptr
-        vocabSize:  int
-        promptAddr: int
-        outTokens:  ptr
+        tokBase:         int
+        tokMeta:         ptr
+        vocabSize:       int
+        promptAddr:      int
+        outTokens:       ptr
+        maxPromptTokens: int
 
     let promptLen = cstrLen(promptAddr)
     var count = 0
+    if maxPromptTokens <= 0 do out 0 end
 
     # BOS token = 1
     native_store of (i64)(outTokens, count, 1)
     count = count + 1
 
-    if promptLen > 0 do
+    if promptLen > 0 & count < maxPromptTokens do
         let spaceStr = " "
         let dummyId = findTokenBytes(tokBase, tokMeta, vocabSize, spaceStr as int, 1)
         if dummyId >= 0 do
@@ -167,7 +169,7 @@ func encodePrompt:
     end
 
     var pos = 0
-    when pos < promptLen loop
+    when pos < promptLen & count < maxPromptTokens loop
         var cpLen = 1
         let b0 = native_read_u8(promptAddr, pos)
         if (b0 and 0xE0) == 0xC0 do cpLen = 2
@@ -181,7 +183,7 @@ func encodePrompt:
             count = count + 1
         else
             var bIdx = 0
-            when bIdx < cpLen loop
+            when bIdx < cpLen & count < maxPromptTokens loop
                 native_store of (i64)(outTokens, count, native_read_u8(promptAddr, pos + bIdx) + 3)
                 count = count + 1
                 bIdx = bIdx + 1

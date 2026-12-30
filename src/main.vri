@@ -4,12 +4,13 @@
  * Runs pretrained `llama2.c` checkpoints (e.g. `stories15M.bin` + `tokenizer.bin`)
  * on CPU with zero Python, zero PyTorch, zero LLVM, and zero manual malloc/free.
  *
- * Stdlib-First architecture:
+ * Idiomatic Vir v4.0 Stdlib-First + Saga Cleanup:
  *   - `os.mmap` (`mmapReadOnly`, `mmapAnonymous`, `mmapReader`, `mmapLen`, `mmapClose`)
  *   - `binary` (`BinaryReader`, `decodeF32LeToF64`, `f32BitsToF64Bits`)
- *   - `math.tensor_q8_0` (`q80GemvSdotF32Rows` 4-row ARM64 NEON SDOT)
+ *   - `math.tensor_q8_0` (`q80QuantizeF32`, `q80GemvSdotF32ToF32Rows`)
  *   - `thread.pool` (`ThreadPool` with dynamic chunk-stealing)
- *   - `string`, `time`, `math`
+ *   - `string` (`equals`, `bytes`, `byte`), `time`, `math`
+ *   - Saga `try / throw / revert / ensure` for flat deterministic OS resource cleanup
  *
  * Usage:
  *   ./vir_llama [checkpoint.bin] [tokenizer.bin] [steps] [prompt] [mode:q8|f32|f64] [threads]
@@ -20,6 +21,7 @@ import sys_open as sysOpen, sys_lseek as sysSeek, sys_close as sysClose,
        VIR_O_RDONLY as openReadOnly, PROT_READ as protRead, PROT_WRITE as protWrite from syscall
 import Result, Success, Failure from result
 import BinaryReader, decodeF32LeToF64 from binary
+import q80QuantizeF32 from math.tensor_q8_0
 import ThreadPool,
        thread_pool_new as threadPoolNew,
        thread_pool_shutdown as threadPoolShutdown from thread.pool
@@ -28,9 +30,15 @@ import time from time
 import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets,
        computeWeightOffsets, computeQ8WeightOffsets,
        computeStateOffsets from llama.model
-import quantizeF32ToQ80 from llama.q8
 import forwardToken, argmaxLogits from llama.transformer
 import indexTokenizer, encodePrompt, printDecodedToken from llama.tokenizer
+
+const
+    maxPromptTokens = 512
+    errOpenFailed   = 1
+    errMmapFailed   = 2
+    errAllocFailed  = 3
+    errDecodeFailed = 4
 
 func parsePositiveInt(text: string) -> int:
     let length = textLib.bytes(text)
@@ -67,14 +75,14 @@ func packAllQ8WeightsFromF32:
         kvDim = (dim * config.kvHeadCount) / config.headCount
         layers = config.layerCount
 
-    quantizeF32ToQ80(weightsFloat, weightOffsets.queryWeight, layers * dim * dim, q8BaseAddr + q8Offsets.queryWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.keyWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.valueWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.outputWeight, layers * dim * dim, q8BaseAddr + q8Offsets.outputWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.gateWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.downWeight, layers * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.upWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight)
-    quantizeF32ToQ80(weightsFloat, weightOffsets.classifier, config.vocabSize * dim, q8BaseAddr + q8Offsets.classifier)
+    q80QuantizeF32(weightsFloat, weightOffsets.queryWeight, layers * dim * dim, q8BaseAddr + q8Offsets.queryWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.keyWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.valueWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.outputWeight, layers * dim * dim, q8BaseAddr + q8Offsets.outputWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.gateWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.downWeight, layers * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.upWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight)
+    q80QuantizeF32(weightsFloat, weightOffsets.classifier, config.vocabSize * dim, q8BaseAddr + q8Offsets.classifier)
 end.
 
 func unwrapInt(result: Result) -> int:
@@ -82,6 +90,28 @@ func unwrapInt(result: Result) -> int:
         Result.Success(value): out value
         Result.Failure(_): out 0
     end
+end.
+
+func emptyMmap() -> Mmap:
+    out Mmap(addr: 0, length: 0, prot: 0, flags: 0, fd: -1, offset: 0)
+end.
+
+func mapAnonymousOrThrow(sizeBytes: int) -> Mmap:
+    let mapRes = mmapAnonymous(sizeBytes, protRead or protWrite)
+    case mapRes
+        Failure(_): throw errAllocFailed
+        Success(region): out region
+    end
+    throw errAllocFailed
+end.
+
+func mapReadOnlyOrThrow(fd: int, sizeBytes: int) -> Mmap:
+    let mapRes = mmapReadOnly(fd, sizeBytes)
+    case mapRes
+        Failure(_): throw errMmapFailed
+        Success(region): out region
+    end
+    throw errMmapFailed
 end.
 
 func executeGeneration:
@@ -136,156 +166,174 @@ func executeGeneration:
         q8Offsets     = computeQ8WeightOffsets(&config)
         stateOffsets  = computeStateOffsets(&config)
         logitsOffset  = stateOffsets.logits
-        q8OutOffset   = stateOffsets.q8OutF64
         scratchOffset = stateOffsets.scratch
         totalElems    = stateOffsets.totalElems
-        q8TotalBytes  = q8Offsets.totalBytes
         weightCount   = (modelSize - 28) / 4
 
     var
-        weightAllocBytes = 4096
-        q8AllocBytes = 4096
-    if mode == 0 do weightAllocBytes = weightCount * 8 end
-    if mode == 1 do q8AllocBytes = q8TotalBytes + 4096 end
+        weightMap    = emptyMmap()
+        q8Map        = emptyMmap()
+        stateMap     = emptyMmap()
+        tokenMetaMap = emptyMmap()
 
-    let
-        weightMapResult = mmapAnonymous(weightAllocBytes, protRead or protWrite)
-        q8MapResult     = mmapAnonymous(q8AllocBytes, protRead or protWrite)
-        stateMapResult  = mmapAnonymous(totalElems * 8, protRead or protWrite)
-        metaMapResult   = mmapAnonymous(vocabSize * 24 + 4096, protRead or protWrite)
+    try:
+        # Allocate ONLY the regions actually required by the active precision mode
+        if mode == 0 do weightMap = mapAnonymousOrThrow(weightCount * 8) end
+        if mode == 1 do q8Map = mapAnonymousOrThrow(q8Offsets.totalBytes + 4096) end
+        stateMap = mapAnonymousOrThrow(totalElems * 8)
+        tokenMetaMap = mapAnonymousOrThrow(vocabSize * 24 + maxPromptTokens * 8)
 
-    case weightMapResult
-        Failure(_): out 3
-        Success(weightRegion):
-            var weightMap = weightRegion
-            case q8MapResult
-                Failure(_):
-                    mmapClose(weightMap)
-                    out 3
-                Success(q8Region):
-                    var q8Map = q8Region
-                    case stateMapResult
-                        Failure(_):
-                            mmapClose(q8Map)
-                            mmapClose(weightMap)
-                            out 3
-                        Success(stateRegion):
-                            var stateMap = stateRegion
-                            case metaMapResult
-                                Failure(_):
-                                    mmapClose(stateMap)
-                                    mmapClose(q8Map)
-                                    mmapClose(weightMap)
-                                    out 3
-                                Success(metaRegion):
-                                    var tokenMetaMap = metaRegion
-                                    let
-                                        rawWeights = (modelAddress + 28) as ptr
-                                        q8BaseAddr = q8Map.addr
-                                        statePtr   = stateMap.addr as ptr
-                                        tokenMeta  = tokenMetaMap.addr as ptr
+        let
+            rawWeights = (modelAddress + 28) as ptr
+            q8BaseAddr = q8Map.addr
+            statePtr   = stateMap.addr as ptr
+            tokenMeta  = tokenMetaMap.addr as ptr
 
-                                    var activeWeights = rawWeights
-                                    let loadTimer = time.timer("load")
-                                    var decodedOk = true
-                                    if mode == 0 do
-                                        activeWeights = weightMap.addr as ptr
-                                        let decodeResult = decodeF32LeToF64(rawPointer, modelSize, 28, activeWeights, weightCount, weightCount)
-                                        case decodeResult
-                                            Result.Failure(message):
-                                                print message
-                                                decodedOk = false
-                                            Result.Success(_):
-                                                decodedOk = true
-                                        end
-                                    eif mode == 1 do
-                                        packAllQ8WeightsFromF32(&config, &weightOffsets, &q8Offsets, rawWeights, q8BaseAddr)
-                                    end
-                                    if !decodedOk do
-                                        mmapClose(tokenMetaMap)
-                                        mmapClose(stateMap)
-                                        mmapClose(q8Map)
-                                        mmapClose(weightMap)
-                                        out 4
-                                    end
-                                    let loadMs = time.timerMs(loadTimer)
-
-                                    indexTokenizer(tokenizerAddress, tokenizerSize, tokenMeta, vocabSize)
-
-                                    let
-                                        promptTokens   = (tokenMetaMap.addr + vocabSize * 24) as ptr
-                                        scratchAddress = stateMap.addr + scratchOffset * 8
-                                        promptCount    = encodePrompt(tokenizerAddress, tokenMeta, vocabSize, promptAddress, promptTokens)
-
-                                    var backgroundWorkers = workerCount - 1
-                                    if backgroundWorkers < 1 do backgroundWorkers = 1 end
-                                    var pool = threadPoolNew(backgroundWorkers)
-                                    var
-                                        token = native_load of (i64)(promptTokens, 0)
-                                        position = 0
-                                        genTimer = time.timer("gen")
-                                        timerStarted = false
-
-                                    when position < maxSteps loop
-                                        forwardToken(pool, &config, &weightOffsets, &q8Offsets, &stateOffsets, activeWeights, q8BaseAddr, statePtr, mode, workerCount, token, position)
-
-                                        var nextToken = 0
-                                        if position < promptCount - 1 do
-                                            nextToken = native_load of (i64)(promptTokens, position + 1)
-                                        else
-                                            if mode == 1 do
-                                                nextToken = argmaxLogits(statePtr, q8OutOffset, vocabSize, 0)
-                                            eif mode == 2 do
-                                                nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize, 1)
-                                            else
-                                                nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize, 0)
-                                            end
-                                        end
-
-                                        position = position + 1
-                                        if nextToken == 1 do break end
-
-                                        printDecodedToken(tokenizerAddress, tokenMeta, scratchAddress, token, nextToken)
-                                        token = nextToken
-
-                                        if !timerStarted do
-                                            genTimer = time.timer("gen")
-                                            timerStarted = true
-                                        end
-                                    end
-
-                                    threadPoolShutdown(pool)
-
-                                    let
-                                        elapsedUs = time.timerNs(genTimer) / 1000
-                                        generated = position - 1
-                                    var tokensPerSecMilli = 0
-                                    if elapsedUs > 0 & generated > 0 do
-                                        tokensPerSecMilli = (generated * 1000000000) / elapsedUs
-                                    end
-                                    let
-                                        wholeSpeed = tokensPerSecMilli / 1000
-                                        fracSpeed  = tokensPerSecMilli mod 1000
-                                    var fracText = "$fracSpeed"
-                                    if fracSpeed < 10 do fracText = "00$fracSpeed"
-                                    eif fracSpeed < 100 do fracText = "0$fracSpeed" end
-
-                                    var modeLabel = "q8_neon_sdot_4row"
-                                    if mode == 2 do modeLabel = "f32_neon_fma"
-                                    eif mode == 0 do modeLabel = "f64_exact" end
-
-                                    print ""
-                                    print "achieved tok/s: $wholeSpeed.$fracText ($generated tokens in $elapsedUs us, mode=$modeLabel, threads=$workerCount, load=$loadMs ms)"
-
-                                    mmapClose(tokenMetaMap)
-                            end
-                            mmapClose(stateMap)
-                    end
-                    mmapClose(q8Map)
+        var activeWeights = rawWeights
+        let loadTimer = time.timer("load")
+        if mode == 0 do
+            activeWeights = weightMap.addr as ptr
+            let decodeResult = decodeF32LeToF64(rawPointer, modelSize, 28, activeWeights, weightCount, weightCount)
+            case decodeResult
+                Result.Failure(message):
+                    print message
+                    throw errDecodeFailed
+                Result.Success(_):
+                    let _ = 0
             end
-            mmapClose(weightMap)
+        eif mode == 1 do
+            packAllQ8WeightsFromF32(&config, &weightOffsets, &q8Offsets, rawWeights, q8BaseAddr)
+        end
+        let loadMs = time.timerMs(loadTimer)
+
+        indexTokenizer(tokenizerAddress, tokenizerSize, tokenMeta, vocabSize)
+
+        let
+            promptTokens   = (tokenMetaMap.addr + vocabSize * 24) as ptr
+            scratchAddress = stateMap.addr + scratchOffset * 8
+            promptCount    = encodePrompt(tokenizerAddress, tokenMeta, vocabSize, promptAddress, promptTokens, maxPromptTokens)
+
+        var backgroundWorkers = workerCount - 1
+        if backgroundWorkers < 1 do backgroundWorkers = 1 end
+        var pool = threadPoolNew(backgroundWorkers)
+
+        var
+            token          = native_load of (i64)(promptTokens, 0)
+            position       = 0
+            prefillStart   = time.now()
+            decodeStart    = prefillStart
+            prefillUs      = 0
+            decodeStarted  = false
+            decodeStartPos = 0
+            useFloat32     = 1
+        if mode == 0 do useFloat32 = 0 end
+
+        when position < maxSteps loop
+            forwardToken(pool, &config, &weightOffsets, &q8Offsets, &stateOffsets, activeWeights, q8BaseAddr, statePtr, mode, workerCount, token, position)
+
+            var nextToken = 0
+            if position < promptCount - 1 do
+                nextToken = native_load of (i64)(promptTokens, position + 1)
+            else
+                nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize, useFloat32)
+            end
+
+            position = position + 1
+            if nextToken == 1 do break end
+
+            printDecodedToken(tokenizerAddress, tokenMeta, scratchAddress, token, nextToken)
+            token = nextToken
+
+            # Start decode timer strictly after prompt prefill finishes (separates prefill vs decode tok/s)
+            if !decodeStarted & position >= promptCount - 1 do
+                prefillUs = time.elapsedNs(prefillStart) / 1000
+                decodeStart = time.now()
+                decodeStartPos = position
+                decodeStarted = true
+            end
+        end
+
+        let elapsedUs = time.elapsedNs(decodeStart) / 1000
+        threadPoolShutdown(pool)
+
+        let decodedTokens = position - decodeStartPos
+        var tokensPerSecMilli = 0
+        if elapsedUs > 0 & decodedTokens > 0 do
+            tokensPerSecMilli = (decodedTokens * 1000000000) / elapsedUs
+        end
+        let
+            wholeSpeed = tokensPerSecMilli / 1000
+            fracSpeed  = tokensPerSecMilli mod 1000
+        var fracText = "$fracSpeed"
+        if fracSpeed < 10 do fracText = "00$fracSpeed"
+        eif fracSpeed < 100 do fracText = "0$fracSpeed" end
+
+        var modeLabel = "q8_neon_sdot_4row"
+        if mode == 2 do modeLabel = "f32_neon_fma"
+        eif mode == 0 do modeLabel = "f64_exact" end
+
+        print ""
+        print "achieved tok/s: $wholeSpeed.$fracText ($decodedTokens decode tokens in $elapsedUs us, prefill=$prefillUs us, mode=$modeLabel, threads=$workerCount, load=$loadMs ms)"
+    revert
+        if tokenMetaMap.addr != 0 do mmapClose(tokenMetaMap) end
+        if stateMap.addr != 0 do mmapClose(stateMap) end
+        if q8Map.addr != 0 do mmapClose(q8Map) end
+        if weightMap.addr != 0 do mmapClose(weightMap) end
+        rethrow
     end
-    out 0
+    if tokenMetaMap.addr != 0 do mmapClose(tokenMetaMap) end
+    if stateMap.addr != 0 do mmapClose(stateMap) end
+    if q8Map.addr != 0 do mmapClose(q8Map) end
+    if weightMap.addr != 0 do mmapClose(weightMap) end
+end.
+
+func runLlamaInternal:
+    in
+        modelPath:     string
+        tokenizerPath: string
+        steps:         int
+        promptAddress: int
+        mode:          int
+        workerCount:   int
+
+    var
+        modelFd      = -1
+        tokenizerFd  = -1
+        modelMap     = emptyMmap()
+        tokenizerMap = emptyMmap()
+
+    try:
+        modelFd = sysOpen(modelPath as int, openReadOnly, 0)
+        if modelFd < 0 do
+            print "vir_llama: failed to open checkpoint: $modelPath"
+            throw errOpenFailed
+        end
+        tokenizerFd = sysOpen(tokenizerPath as int, openReadOnly, 0)
+        if tokenizerFd < 0 do
+            print "vir_llama: failed to open tokenizer: $tokenizerPath"
+            throw errOpenFailed
+        end
+
+        let
+            modelSize     = sysSeek(modelFd, 0, 2)
+            tokenizerSize = sysSeek(tokenizerFd, 0, 2)
+        sysSeek(modelFd, 0, 0)
+        sysSeek(tokenizerFd, 0, 0)
+
+        modelMap = mapReadOnlyOrThrow(modelFd, modelSize)
+        tokenizerMap = mapReadOnlyOrThrow(tokenizerFd, tokenizerSize)
+        executeGeneration(modelMap, tokenizerMap, steps, promptAddress, mode, workerCount)
+    revert
+        if tokenizerMap.addr != 0 do mmapClose(tokenizerMap) end
+        if modelMap.addr != 0 do mmapClose(modelMap) end
+        if tokenizerFd >= 0 do sysClose(tokenizerFd) end
+        if modelFd >= 0 do sysClose(modelFd) end
+        rethrow
+    end
+    if tokenizerMap.addr != 0 do mmapClose(tokenizerMap) end
+    if modelMap.addr != 0 do mmapClose(modelMap) end
+    if tokenizerFd >= 0 do sysClose(tokenizerFd) end
+    if modelFd >= 0 do sysClose(modelFd) end
 end.
 
 func runLlama:
@@ -297,49 +345,12 @@ func runLlama:
         mode:          int
         workerCount:   int
 
-    let
-        modelFd     = sysOpen(modelPath as int, openReadOnly, 0)
-        tokenizerFd = sysOpen(tokenizerPath as int, openReadOnly, 0)
-    if modelFd < 0 do
-        print "vir_llama: failed to open checkpoint: $modelPath"
-        out 1
-    end
-    if tokenizerFd < 0 do
-        sysClose(modelFd)
-        print "vir_llama: failed to open tokenizer: $tokenizerPath"
-        out 1
-    end
-
-    let
-        modelSize     = sysSeek(modelFd, 0, 2)
-        tokenizerSize = sysSeek(tokenizerFd, 0, 2)
-    sysSeek(modelFd, 0, 0)
-    sysSeek(tokenizerFd, 0, 0)
-
     var exitCode = 0
-    let modelMapResult = mmapReadOnly(modelFd, modelSize)
-    case modelMapResult
-        Failure(_):
-            print "vir_llama: mmap checkpoint failed"
-            exitCode = 2
-        Success(modelRegion):
-            var modelMap = modelRegion
-            let tokenizerMapResult = mmapReadOnly(tokenizerFd, tokenizerSize)
-            case tokenizerMapResult
-                Failure(_):
-                    print "vir_llama: mmap tokenizer failed"
-                    exitCode = 2
-                Success(tokenizerRegion):
-                    var tokenizerMap = tokenizerRegion
-                    let generationCode = executeGeneration(modelMap, tokenizerMap, steps, promptAddress, mode, workerCount)
-                    exitCode = generationCode
-                    mmapClose(tokenizerMap)
-            end
-            mmapClose(modelMap)
+    try:
+        runLlamaInternal(modelPath, tokenizerPath, steps, promptAddress, mode, workerCount)
+    revert
+        exitCode = erx
     end
-
-    sysClose(tokenizerFd)
-    sysClose(modelFd)
     out exitCode
 end.
 

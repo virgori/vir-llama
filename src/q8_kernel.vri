@@ -2,70 +2,19 @@
  * examples/ai/vir_llama/q8_kernel.vri — Stdlib-First Q8_0 4-Row SDOT & NEON f32x4 FMA Dispatch
  ##
 
-import abs_f as absFloat from math
 import native_atomic_i64_store as atomicStore,
        native_atomic_i64_fetch_add as atomicFetchAdd from thread
 import ThreadPool,
        thread_pool_submit as poolSubmit,
        thread_pool_wait_all as poolWaitAll from thread.pool
 import Q80_BLOCK_ELEMENTS as q80BlockElements,
-       Q80_F32_SCALE_BYTES as q80ScaleBytes,
        Q80_F32_BLOCK_BYTES as q80BlockBytes,
-       q80GemvSdotF32Rows from math.tensor_q8_0
+       q80GemvSdotF32ToF32Rows from math.tensor_q8_0
 
 # Cache-line-isolated shared dispatch context (256 bytes at contextAddress):
 #   CL0 (0..71):  kind(0), weightAddr(8), inputAddr(16), outputPtr(24), outputOffset(32),
 #                 innerCount(40), rowCount(48), weightOffset(56), chunkRows(64)
 #   CL1 (128):    nextRow (atomic dynamic chunk-stealing cursor)
-
-func roundToInt8Byte(value: f64) -> int:
-    var quantized = 0
-    if value >= 0.0 do
-        quantized = (value + 0.5) as int
-    else
-        quantized = (value - 0.5) as int
-    end
-    if quantized > 127 do quantized = 127 end
-    if quantized < -127 do quantized = -127 end
-    out quantized and 0xFF
-end.
-
-func quantizeF32ToQ80:
-    in
-        source:       ptr
-        sourceOffset: int
-        elementCount: int
-        targetAddr:   int
-
-    let blockCount = elementCount / q80BlockElements
-    var blockIndex = 0
-    when blockIndex < blockCount loop
-        let
-            elementBase = sourceOffset + blockIndex * q80BlockElements
-            blockAddr   = targetAddr + blockIndex * q80BlockBytes
-        var
-            maxAbs: f64 = 0.0
-            i = 0
-        when i < q80BlockElements loop
-            let magnitude = absFloat(native_load of (f32)(source, elementBase + i))
-            if magnitude > maxAbs do maxAbs = magnitude end
-            i = i + 1
-        end
-
-        let scale = maxAbs / 127.0
-        var inverseScale: f64 = 0.0
-        if scale > 0.0 do inverseScale = 1.0 / scale end
-        native_store of (f32)(blockAddr as ptr, 0, scale)
-
-        i = 0
-        when i < q80BlockElements loop
-            let scaled = native_load of (f32)(source, elementBase + i) * inverseScale
-            native_write_u8(blockAddr, q80ScaleBytes + i, roundToInt8Byte(scaled))
-            i = i + 1
-        end
-        blockIndex = blockIndex + 1
-    end
-end.
 
 func f32MatmulRows:
     in
@@ -131,21 +80,6 @@ func f64MatmulRows:
     end
 end.
 
-func narrowF64ToF32:
-    in
-        source:       ptr
-        sourceOffset: int
-        target:       ptr
-        targetOffset: int
-        count:        int
-
-    var i = 0
-    when i < count loop
-        native_store of (f32)(target, targetOffset + i, native_load of (f64)(source, sourceOffset + i))
-        i = i + 1
-    end
-end.
-
 func stealChunksWorker(contextAddress: int):
     let
         kind         = native_read_i64(contextAddress, 0)
@@ -167,7 +101,7 @@ func stealChunksWorker(contextAddress: int):
         if endRow > rowCount do endRow = rowCount end
 
         if kind == 1 do
-            q80GemvSdotF32Rows(weightAddr, rowStride, inputAddr, outputPtr, outputOffset, startRow, endRow, innerCount)
+            q80GemvSdotF32ToF32Rows(weightAddr, rowStride, inputAddr, outputPtr, outputOffset, startRow, endRow, innerCount)
         eif kind == 3 do
             f32MatmulRows(outputPtr, outputOffset, inputAddr, weightAddr as ptr, weightOffset, innerCount, startRow, endRow)
         else
@@ -193,15 +127,14 @@ func dispatchPool:
     poolWaitAll(pool)
 end.
 
+# Expects caller to have quantized the activation vector into `inputQ8Addr`
+# once per shared input (matching `runq.c` — avoids redundant re-quantization).
 func matmulQ80Parallel:
     ref
         pool: ThreadPool
     in
         state:          ptr
         outputOffset:   int
-        q8OutOffset:    int
-        narrowOutput:   int
-        inputOffset:    int
         inputQ8Addr:    int
         weightQ8Addr:   int
         width:          int
@@ -209,16 +142,12 @@ func matmulQ80Parallel:
         contextAddress: int
         workerCount:    int
 
-    quantizeF32ToQ80(state, inputOffset, width, inputQ8Addr)
     let
         blockCount = width / q80BlockElements
         rowStride  = blockCount * q80BlockBytes
 
     if workerCount <= 1 || rows < 2048 do
-        q80GemvSdotF32Rows(weightQ8Addr, rowStride, inputQ8Addr, state, q8OutOffset, 0, rows, blockCount)
-        if narrowOutput == 1 do
-            narrowF64ToF32(state, q8OutOffset, state, outputOffset, rows)
-        end
+        q80GemvSdotF32ToF32Rows(weightQ8Addr, rowStride, inputQ8Addr, state, outputOffset, 0, rows, blockCount)
         out
     end
 
@@ -226,14 +155,11 @@ func matmulQ80Parallel:
     native_write_i64(contextAddress, 8, weightQ8Addr)
     native_write_i64(contextAddress, 16, inputQ8Addr)
     native_write_i64(contextAddress, 24, state as int)
-    native_write_i64(contextAddress, 32, q8OutOffset)
+    native_write_i64(contextAddress, 32, outputOffset)
     native_write_i64(contextAddress, 40, blockCount)
     native_write_i64(contextAddress, 48, rows)
     native_write_i64(contextAddress, 64, 256)
     dispatchPool(pool, contextAddress, workerCount)
-    if narrowOutput == 1 do
-        narrowF64ToF32(state, q8OutOffset, state, outputOffset, rows)
-    end
 end.
 
 func matmulF32Parallel:
@@ -300,6 +226,6 @@ func matmulF64Parallel:
     dispatchPool(pool, contextAddress, workerCount)
 end.
 
-export quantizeF32ToQ80, matmulQ80Parallel
+export matmulQ80Parallel
 export f32MatmulRows, matmulF32Parallel
 export f64MatmulRows, matmulF64Parallel
