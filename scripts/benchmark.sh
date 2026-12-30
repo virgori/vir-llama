@@ -63,10 +63,11 @@ def run_bench(cmd, rounds=5):
     scores = []
     text = ""
     for _ in range(rounds):
-        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
-        m = re.search(r"achieved tok/s:\s*([0-9.]+)", out)
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        combined = res.stdout + "\n" + res.stderr
+        m = re.search(r"achieved tok/s:\s*([0-9.]+)", combined)
         scores.append(float(m.group(1)))
-        text = "\n".join(l for l in out.splitlines() if "achieved tok/s:" not in l).strip()
+        text = "\n".join(l for l in res.stdout.splitlines() if "achieved tok/s:" not in l).strip()
     return statistics.median(scores), max(scores), text
 
 float_configs = [
