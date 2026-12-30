@@ -1,0 +1,152 @@
+##
+ * examples/ai/native_tensor_ai_cpu.vri
+ * ======================================
+ * Zero-dependency, CPU-only AI inference proof in pure Vir v4.0.
+ * Demonstrates Vir's first-class language primitives:
+ *   - Lexical `arena:` for deterministic zero-GC tensor memory reclamation
+ *   - Static 64-byte-aligned `tensor[f32; ...]` and `tensor[f16; ...]`
+ *   - Native matrix multiply (`**`) and single-rounding hardware FMA (`><`)
+ *   - Native compile-time `quantize(..., bits: 8)` and `quantize(..., bits: 4)`
+ *   - Forward-only `infer:` execution blocks (zero gradient buffers)
+ ##
+
+import time from time
+
+const
+    batchSize = 16
+    modelDim  = 128
+    hiddenDim = 256
+    warmupRuns = 2
+    benchRuns  = 20
+
+func runDenseLayerBenchmark() -> int:
+    arena:
+        var
+            input:  tensor[f32; 16, 128]
+            weight1: tensor[f32; 128, 256]
+            weight2: tensor[f32; 256, 128]
+            r = 0
+
+        # Deterministic synthetic activations & weights (no external files)
+        when r < batchSize loop
+            var c = 0
+            when c < modelDim loop
+                input[r, c] = (((r * 7 + c * 3) mod 19) - 9) as f32 * 0.05
+                c = c + 1
+            end
+            r = r + 1
+        end
+
+        r = 0
+        when r < modelDim loop
+            var c = 0
+            when c < hiddenDim loop
+                weight1[r, c] = (((r * 5 + c * 11) mod 23) - 11) as f32 * 0.02
+                c = c + 1
+            end
+            r = r + 1
+        end
+
+        r = 0
+        when r < hiddenDim loop
+            var c = 0
+            when c < modelDim loop
+                weight2[r, c] = (((r * 13 + c * 7) mod 17) - 8) as f32 * 0.02
+                c = c + 1
+            end
+            r = r + 1
+        end
+
+        var
+            checksumMatmul: f32 = 0.0
+            checksumFma:    f32 = 0.0
+            iter = 0
+
+        # Warmup
+        when iter < warmupRuns loop
+            infer:
+                let h = input ** weight1
+                let y = h ** weight2
+                checksumMatmul = checksumMatmul + y[0, 0]
+            end
+            iter = iter + 1
+        end
+
+        # 1. Native FP32 MatMul (**) 2-layer FFN
+        checksumMatmul = 0.0
+        let matmulTimer = time.timer("fp32-matmul")
+        iter = 0
+        when iter < benchRuns loop
+            infer:
+                let
+                    hidden = input ** weight1
+                    output = hidden ** weight2
+                checksumMatmul = checksumMatmul + output[0, 0] + output[15, 127]
+            end
+            iter = iter + 1
+        end
+        let matmulUs = time.timerNs(matmulTimer) / 1000 / benchRuns
+
+        # 2. Native FP32 Hardware FMA (><) 2-layer FFN
+        let fmaTimer = time.timer("fp32-fma")
+        iter = 0
+        when iter < benchRuns loop
+            infer:
+                let
+                    hidden = input >< weight1
+                    output = hidden >< weight2
+                checksumFma = checksumFma + output[0, 0] + output[15, 127]
+            end
+            iter = iter + 1
+        end
+        let fmaUs = time.timerNs(fmaTimer) / 1000 / benchRuns
+
+        # 3. Native INT8 & INT4 Quantized Inference (FP32 -> Q8 / Q4)
+        var
+            qWeight: tensor[f32; 64, 64]
+            qInput:  tensor[f32; 64, 1]
+            i = 0
+        when i < 64 loop
+            qInput[i, 0] = (((i * 3) mod 7) - 3) as f32
+            var j = 0
+            when j < 64 loop
+                qWeight[i, j] = (((i + j * 5) mod 9) - 4) as f32
+                j = j + 1
+            end
+            i = i + 1
+        end
+
+        let
+            packedInt8 = quantize(qWeight, bits: 8)
+            packedInt4 = quantize(qWeight, bits: 4)
+            quantTimer = time.timer("q8-q4-infer")
+
+        var
+            q8Sample: f32 = 0.0
+            q4Sample: f32 = 0.0
+        infer:
+            let
+                out8 = packedInt8 ** qInput
+                out4 = packedInt4 ** qInput
+            q8Sample = out8[0, 0]
+            q4Sample = out4[0, 0]
+        end
+        let
+            quantUs = time.timerNs(quantTimer) / 1000
+            matmulSumMilli = (checksumMatmul * 1000.0) as int
+            fmaSumMilli    = (checksumFma * 1000.0) as int
+            q8Val          = q8Sample as int
+            q4Val          = q4Sample as int
+
+        print "=== Vir v4.0 Native CPU-Only AI Inference Proof ==="
+        print "Model: 2-Layer FFN [16x128 -> 256 -> 128] + Q8/Q4 [64x64]"
+        print "  FP32 MatMul (**): $matmulUs us/pass (checksum*1000=$matmulSumMilli)"
+        print "  FP32 FMA    (><): $fmaUs us/pass (checksum*1000=$fmaSumMilli)"
+        print "  INT8 + INT4 quantize + infer: $quantUs us (q8[0]=$q8Val, q4[0]=$q4Val)"
+    end
+    out 0
+end.
+
+func main() -> int:
+    out runDenseLayerBenchmark()
+end.

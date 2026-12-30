@@ -1,0 +1,281 @@
+##
+ * examples/ai/vir_llama/transformer.vri — Llama-2 Forward Pass (Q8_0 NEON SDOT & FP64)
+ ##
+
+import sqrt, exp, sin, cos, pow from math
+import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets, q8BytesForElems from llama.model
+import matmulQ80Parallel, matmulF64Parallel from llama.q8
+
+func rmsnorm:
+    in
+        state:  ptr
+        outOff: int
+        xOff:   int
+        wBase:  ptr
+        wOff:   int
+        size:   int
+
+    var
+        ss: f64 = 0.0
+        j = 0
+    when j < size loop
+        let v = native_load of (f64)(state, xOff + j)
+        ss = ss + v * v
+        j = j + 1
+    end
+    let inv = 1.0 / sqrt(ss / (size as f64) + 0.00001)
+    j = 0
+    when j < size loop
+        let
+            xv = native_load of (f64)(state, xOff + j)
+            wv = native_load of (f64)(wBase, wOff + j)
+        native_store of (f64)(state, outOff + j, wv * (inv * xv))
+        j = j + 1
+    end
+end.
+
+func softmax:
+    in
+        buf:  ptr
+        off:  int
+        size: int
+
+    var
+        maxVal = native_load of (f64)(buf, off)
+        i = 1
+    when i < size loop
+        let v = native_load of (f64)(buf, off + i)
+        if v > maxVal do maxVal = v end
+        i = i + 1
+    end
+
+    var sum: f64 = 0.0
+    i = 0
+    when i < size loop
+        let e = exp(native_load of (f64)(buf, off + i) - maxVal)
+        native_store of (f64)(buf, off + i, e)
+        sum = sum + e
+        i = i + 1
+    end
+
+    let invSum = 1.0 / sum
+    i = 0
+    when i < size loop
+        native_store of (f64)(buf, off + i, native_load of (f64)(buf, off + i) * invSum)
+        i = i + 1
+    end
+end.
+
+func applyRopeAndAttention:
+    in
+        cfg:         &ModelConfig
+        so:          &StateOffsets
+        state:       ptr
+        loff:        int
+        kOff:        int
+        pos:         int
+        dim:         int
+        kvDim:       int
+        kvMul:       int
+        headSize:    int
+        invSqrtHead: f64
+
+    var i = 0
+    when i < dim loop
+        let
+            headDim = i mod headSize
+            freq = 1.0 / pow(10000.0, (headDim as f64) / (headSize as f64))
+            angle = (pos as f64) * freq
+            fcr = cos(angle)
+            fci = sin(angle)
+            q0 = native_load of (f64)(state, so.q + i)
+            q1 = native_load of (f64)(state, so.q + i + 1)
+        native_store of (f64)(state, so.q + i, q0 * fcr - q1 * fci)
+        native_store of (f64)(state, so.q + i + 1, q0 * fci + q1 * fcr)
+        if i < kvDim do
+            let
+                k0 = native_load of (f64)(state, kOff + i)
+                k1 = native_load of (f64)(state, kOff + i + 1)
+            native_store of (f64)(state, kOff + i, k0 * fcr - k1 * fci)
+            native_store of (f64)(state, kOff + i + 1, k0 * fci + k1 * fcr)
+        end
+        i = i + 2
+    end
+
+    var h = 0
+    when h < cfg.headCount loop
+        let
+            qHead = so.q + h * headSize
+            attHead = so.att + h * cfg.seqLen
+            kvHead = (h / kvMul) * headSize
+            xbHead = so.xb + h * headSize
+
+        var t = 0
+        when t <= pos loop
+            let kStep = so.keyCache + loff + t * kvDim + kvHead
+            var
+                score: f64 = 0.0
+                dIdx = 0
+            when dIdx < headSize loop
+                score = score + native_load of (f64)(state, qHead + dIdx) * native_load of (f64)(state, kStep + dIdx)
+                dIdx = dIdx + 1
+            end
+            native_store of (f64)(state, attHead + t, score * invSqrtHead)
+            t = t + 1
+        end
+
+        softmax(state, attHead, pos + 1)
+
+        var dIdx = 0
+        when dIdx < headSize loop
+            native_store of (f64)(state, xbHead + dIdx, 0.0)
+            dIdx = dIdx + 1
+        end
+
+        t = 0
+        when t <= pos loop
+            let
+                vStep = so.valueCache + loff + t * kvDim + kvHead
+                weight = native_load of (f64)(state, attHead + t)
+            dIdx = 0
+            when dIdx < headSize loop
+                let prev = native_load of (f64)(state, xbHead + dIdx)
+                native_store of (f64)(state, xbHead + dIdx, prev + weight * native_load of (f64)(state, vStep + dIdx))
+                dIdx = dIdx + 1
+            end
+            t = t + 1
+        end
+        h = h + 1
+    end
+end.
+
+func addResidual(state: ptr, dstOff: int, srcOff: int, size: int):
+    var i = 0
+    when i < size loop
+        let v = native_load of (f64)(state, dstOff + i) + native_load of (f64)(state, srcOff + i)
+        native_store of (f64)(state, dstOff + i, v)
+        i = i + 1
+    end
+end.
+
+func applySwiglu(state: ptr, hbOff: int, hb2Off: int, hiddenDim: int):
+    var i = 0
+    when i < hiddenDim loop
+        let
+            val = native_load of (f64)(state, hbOff + i)
+            silu = val / (1.0 + exp(0.0 - val))
+            gated = silu * native_load of (f64)(state, hb2Off + i)
+        native_store of (f64)(state, hbOff + i, gated)
+        i = i + 1
+    end
+end.
+
+func forwardToken:
+    in
+        cfg:        &ModelConfig
+        wo:         &WeightOffsets
+        q8o:        &Q8WeightOffsets
+        so:         &StateOffsets
+        wBase:      ptr
+        q8BaseAddr: int
+        state:      ptr
+        useQ8:      int
+        numWorkers: int
+        token:      int
+        pos:        int
+
+    let
+        dim = cfg.dim
+        hiddenDim = cfg.hiddenDim
+        kvDim = (dim * cfg.kvHeadCount) / cfg.headCount
+        kvMul = cfg.headCount / cfg.kvHeadCount
+        headSize = dim / cfg.headCount
+        invSqrtHead = 1.0 / sqrt(headSize as f64)
+        embRow = wo.tokenEmb + token * dim
+        stateAddr = state as int
+        xQ8Addr = stateAddr + so.qActBytes * 8
+        poolAddr = stateAddr + so.taskCtx * 8
+        wqLayerBytes = q8BytesForElems(dim * dim)
+        wkLayerBytes = q8BytesForElems(dim * kvDim)
+        ffnLayerBytes = q8BytesForElems(dim * hiddenDim)
+
+    var i = 0
+    when i < dim loop
+        native_store of (f64)(state, so.x + i, native_load of (f64)(wBase, embRow + i))
+        i = i + 1
+    end
+
+    var layer = 0
+    when layer < cfg.layerCount loop
+        rmsnorm(state, so.xb, so.x, wBase, wo.rmsAtt + layer * dim, dim)
+
+        let
+            loff = layer * cfg.seqLen * kvDim
+            kOff = so.keyCache + loff + pos * kvDim
+            vOff = so.valueCache + loff + pos * kvDim
+
+        if useQ8 == 1 do
+            matmulQ80Parallel(state, so.q, so.xb, xQ8Addr, q8BaseAddr + q8o.wq + layer * wqLayerBytes, dim, dim, poolAddr, numWorkers)
+            matmulQ80Parallel(state, kOff, so.xb, xQ8Addr, q8BaseAddr + q8o.wk + layer * wkLayerBytes, dim, kvDim, poolAddr, numWorkers)
+            matmulQ80Parallel(state, vOff, so.xb, xQ8Addr, q8BaseAddr + q8o.wv + layer * wkLayerBytes, dim, kvDim, poolAddr, numWorkers)
+        else
+            matmulF64Parallel(state, so.q, so.xb, wBase, wo.wq + layer * dim * dim, dim, dim, poolAddr, numWorkers)
+            matmulF64Parallel(state, kOff, so.xb, wBase, wo.wk + layer * dim * kvDim, dim, kvDim, poolAddr, numWorkers)
+            matmulF64Parallel(state, vOff, so.xb, wBase, wo.wv + layer * dim * kvDim, dim, kvDim, poolAddr, numWorkers)
+        end
+
+        applyRopeAndAttention(cfg, so, state, loff, kOff, pos, dim, kvDim, kvMul, headSize, invSqrtHead)
+
+        if useQ8 == 1 do
+            matmulQ80Parallel(state, so.xb2, so.xb, xQ8Addr, q8BaseAddr + q8o.wo + layer * wqLayerBytes, dim, dim, poolAddr, numWorkers)
+        else
+            matmulF64Parallel(state, so.xb2, so.xb, wBase, wo.wo + layer * dim * dim, dim, dim, poolAddr, numWorkers)
+        end
+        addResidual(state, so.x, so.xb2, dim)
+
+        rmsnorm(state, so.xb, so.x, wBase, wo.rmsFfn + layer * dim, dim)
+        if useQ8 == 1 do
+            matmulQ80Parallel(state, so.hb, so.xb, xQ8Addr, q8BaseAddr + q8o.w1 + layer * ffnLayerBytes, dim, hiddenDim, poolAddr, numWorkers)
+            matmulQ80Parallel(state, so.hb2, so.xb, xQ8Addr, q8BaseAddr + q8o.w3 + layer * ffnLayerBytes, dim, hiddenDim, poolAddr, numWorkers)
+        else
+            matmulF64Parallel(state, so.hb, so.xb, wBase, wo.w1 + layer * dim * hiddenDim, dim, hiddenDim, poolAddr, numWorkers)
+            matmulF64Parallel(state, so.hb2, so.xb, wBase, wo.w3 + layer * dim * hiddenDim, dim, hiddenDim, poolAddr, numWorkers)
+        end
+
+        applySwiglu(state, so.hb, so.hb2, hiddenDim)
+
+        if useQ8 == 1 do
+            matmulQ80Parallel(state, so.xb, so.hb, xQ8Addr, q8BaseAddr + q8o.w2 + layer * ffnLayerBytes, hiddenDim, dim, poolAddr, numWorkers)
+        else
+            matmulF64Parallel(state, so.xb, so.hb, wBase, wo.w2 + layer * hiddenDim * dim, hiddenDim, dim, poolAddr, numWorkers)
+        end
+        addResidual(state, so.x, so.xb, dim)
+
+        layer = layer + 1
+    end
+
+    rmsnorm(state, so.x, so.x, wBase, wo.rmsFinal, dim)
+    if useQ8 == 1 do
+        matmulQ80Parallel(state, so.logits, so.x, xQ8Addr, q8BaseAddr + q8o.wcls, dim, cfg.vocabSize, poolAddr, numWorkers)
+    else
+        matmulF64Parallel(state, so.logits, so.x, wBase, wo.wcls, dim, cfg.vocabSize, poolAddr, numWorkers)
+    end
+end.
+
+func argmaxLogits(state: ptr, logitsOff: int, vocabSize: int) -> int:
+    var
+        bestIdx = 0
+        bestVal = native_load of (f64)(state, logitsOff)
+        i = 1
+    when i < vocabSize loop
+        let v = native_load of (f64)(state, logitsOff + i)
+        if v > bestVal do
+            bestVal = v
+            bestIdx = i
+        end
+        i = i + 1
+    end
+    out bestIdx
+end.
+
+export forwardToken, argmaxLogits

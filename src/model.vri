@@ -1,0 +1,234 @@
+##
+ * examples/ai/vir_llama/model.vri — Llama-2 config, offsets & f32->f64 decoder
+ ##
+
+const
+    q8BlockElems = 32
+    q8BlockBytes = 40
+
+entity ModelConfig:
+    dim:           int
+    hiddenDim:     int
+    layerCount:    int
+    headCount:     int
+    kvHeadCount:   int
+    vocabSize:     int
+    seqLen:        int
+    sharedWeights: int
+end.
+
+entity WeightOffsets:
+    tokenEmb: int
+    rmsAtt:   int
+    wq:       int
+    wk:       int
+    wv:       int
+    wo:       int
+    rmsFfn:   int
+    w1:       int
+    w2:       int
+    w3:       int
+    rmsFinal: int
+    wcls:     int
+end.
+
+# Byte offsets into the packed Q8_0 weight buffer (40 bytes per 32 weights)
+entity Q8WeightOffsets:
+    wq:         int
+    wk:         int
+    wv:         int
+    wo:         int
+    w1:         int
+    w2:         int
+    w3:         int
+    wcls:       int
+    totalBytes: int
+end.
+
+entity StateOffsets:
+    x:          int
+    xb:         int
+    xb2:        int
+    hb:         int
+    hb2:        int
+    q:          int
+    att:        int
+    logits:     int
+    keyCache:   int
+    valueCache: int
+    qActBytes:  int
+    taskCtx:    int
+    scratch:    int
+    totalElems: int
+end.
+
+func f32BitsToF64Bits(bits: int) -> int:
+    let
+        u = bits and 0xFFFFFFFF
+        sign = (u shr 31) and 1
+        exp32 = (u shr 23) and 0xFF
+        mant32 = u and 0x7FFFFF
+    if exp32 == 0 do
+        if mant32 == 0 do out sign shl 63 end
+        var
+            m = mant32
+            e = -126
+        when (m and 0x800000) == 0 loop
+            m = m shl 1
+            e = e - 1
+        end
+        let
+            exp64 = e + 1023
+            mant64 = (m and 0x7FFFFF) shl 29
+        out (sign shl 63) or (exp64 shl 52) or mant64
+    end
+    if exp32 == 255 do
+        out (sign shl 63) or (0x7FF shl 52) or (mant32 shl 29)
+    end
+    let
+        exp64 = exp32 + 896
+        mant64 = mant32 shl 29
+    out (sign shl 63) or (exp64 shl 52) or mant64
+end.
+
+func q8BytesForElems(elemCount: int) -> int:
+    out (elemCount / q8BlockElems) * q8BlockBytes
+end.
+
+func computeWeightOffsets(cfg: &ModelConfig) -> WeightOffsets:
+    let
+        headSize = cfg.dim / cfg.headCount
+        kvDim = (cfg.dim * cfg.kvHeadCount) / cfg.headCount
+        nLayers = cfg.layerCount
+    var off = 0
+    let tokenEmb = off
+    off = off + cfg.vocabSize * cfg.dim
+    let rmsAtt = off
+    off = off + nLayers * cfg.dim
+    let wq = off
+    off = off + nLayers * cfg.dim * cfg.dim
+    let wk = off
+    off = off + nLayers * cfg.dim * kvDim
+    let wv = off
+    off = off + nLayers * cfg.dim * kvDim
+    let wo = off
+    off = off + nLayers * cfg.dim * cfg.dim
+    let rmsFfn = off
+    off = off + nLayers * cfg.dim
+    let w1 = off
+    off = off + nLayers * cfg.dim * cfg.hiddenDim
+    let w2 = off
+    off = off + nLayers * cfg.hiddenDim * cfg.dim
+    let w3 = off
+    off = off + nLayers * cfg.dim * cfg.hiddenDim
+    let rmsFinal = off
+    off = off + cfg.dim
+    off = off + cfg.seqLen * headSize
+    var wcls = off
+    if cfg.sharedWeights == 1 do wcls = tokenEmb end
+    out WeightOffsets(
+        tokenEmb: tokenEmb,
+        rmsAtt: rmsAtt,
+        wq: wq,
+        wk: wk,
+        wv: wv,
+        wo: wo,
+        rmsFfn: rmsFfn,
+        w1: w1,
+        w2: w2,
+        w3: w3,
+        rmsFinal: rmsFinal,
+        wcls: wcls
+    )
+end.
+
+func computeQ8WeightOffsets(cfg: &ModelConfig) -> Q8WeightOffsets:
+    let
+        kvDim = (cfg.dim * cfg.kvHeadCount) / cfg.headCount
+        nLayers = cfg.layerCount
+    var byteOff = 0
+    let wq = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * cfg.dim)
+    let wk = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * kvDim)
+    let wv = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * kvDim)
+    let wo = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * cfg.dim)
+    let w1 = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * cfg.hiddenDim)
+    let w2 = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.hiddenDim * cfg.dim)
+    let w3 = byteOff
+    byteOff = byteOff + q8BytesForElems(nLayers * cfg.dim * cfg.hiddenDim)
+    let wcls = byteOff
+    byteOff = byteOff + q8BytesForElems(cfg.vocabSize * cfg.dim)
+    out Q8WeightOffsets(
+        wq: wq,
+        wk: wk,
+        wv: wv,
+        wo: wo,
+        w1: w1,
+        w2: w2,
+        w3: w3,
+        wcls: wcls,
+        totalBytes: byteOff
+    )
+end.
+
+func computeStateOffsets(cfg: &ModelConfig) -> StateOffsets:
+    let kvDim = (cfg.dim * cfg.kvHeadCount) / cfg.headCount
+    var maxAct = cfg.dim
+    if cfg.hiddenDim > maxAct do maxAct = cfg.hiddenDim end
+    let qActSlots = (q8BytesForElems(maxAct) + 7) / 8 + 8
+
+    var off = 0
+    let x = off
+    off = off + cfg.dim
+    let xb = off
+    off = off + cfg.dim
+    let xb2 = off
+    off = off + cfg.dim
+    let hb = off
+    off = off + cfg.hiddenDim
+    let hb2 = off
+    off = off + cfg.hiddenDim
+    let q = off
+    off = off + cfg.dim
+    let att = off
+    off = off + cfg.headCount * cfg.seqLen
+    let logits = off
+    off = off + cfg.vocabSize
+    let keyCache = off
+    off = off + cfg.layerCount * cfg.seqLen * kvDim
+    let valueCache = off
+    off = off + cfg.layerCount * cfg.seqLen * kvDim
+    let qActBytes = off
+    off = off + qActSlots
+    # 64 workers * 8 i64 slots = 512 i64 slots for zero-alloc thread task contexts
+    let taskCtx = off
+    off = off + 512
+    let scratch = off
+    off = off + 32
+    out StateOffsets(
+        x: x,
+        xb: xb,
+        xb2: xb2,
+        hb: hb,
+        hb2: hb2,
+        q: q,
+        att: att,
+        logits: logits,
+        keyCache: keyCache,
+        valueCache: valueCache,
+        qActBytes: qActBytes,
+        taskCtx: taskCtx,
+        scratch: scratch,
+        totalElems: off
+    )
+end.
+
+export q8BlockElems, q8BlockBytes
+export ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets
+export f32BitsToF64Bits, q8BytesForElems
+export computeWeightOffsets, computeQ8WeightOffsets, computeStateOffsets

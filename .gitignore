@@ -1,0 +1,6 @@
+build/
+models/
+vir_llama
+native_tensor_ai_cpu
+*.bin
+.DS_Store

@@ -1,0 +1,408 @@
+##
+ * examples/ai/vir_llama/q8_kernel.vri — Q8_0 NEON SDOT + Generation-Barrier Pool
+ * ===============================================================================
+ * Block layout (matches Vir stdlib `math.tensor_q8_0`):
+ *   [f64 scale: 8 bytes][32 signed int8 values: 32 bytes] = 40 bytes / block
+ *
+ * Uses Vir's native hardware intrinsic `native_sdot_i8x32(a_ptr, b_ptr) -> i64`
+ * (ARM64 NEON SDOT on Apple Silicon / Linux ARM64; portable fallback on x86-64)
+ * with 4-row tiling and a llama.cpp-style persistent generation-barrier pool
+ * (main thread executes slice 0, workers 1..N-1 execute slices 1..N-1).
+ ##
+
+import native_thread_spawn, native_thread_join, native_thread_yield,
+       native_mutex_create, native_mutex_destroy,
+       native_mutex_lock, native_mutex_unlock,
+       native_condvar_create, native_condvar_destroy,
+       native_condvar_wait, native_condvar_broadcast,
+       native_atomic_i64_load, native_atomic_i64_store,
+       native_atomic_i64_fetch_add from thread
+import q8BlockElems, q8BlockBytes from llama.model
+
+# Shared pool memory layout (at poolAddr, backed by stateMap, 16-slot header + worker slots):
+#   offset 0:   mtx
+#   offset 8:   cvWork
+#   offset 16:  cvDone
+#   offset 24:  numWorkers
+#   offset 32:  gen (atomic counter)
+#   offset 40:  doneCount (atomic counter)
+#   offset 48:  shutdown (atomic 0/1)
+#   offset 56:  jobKind (1 = Q8_0 SDOT, 2 = FP64)
+#   offset 64:  wAddr
+#   offset 72:  xAddr (or xOff for f64)
+#   offset 80:  outPtr
+#   offset 88:  outOff
+#   offset 96:  nParam (nBlocks for q8, n for f64)
+#   offset 104: dParam (total rows)
+#   offset 112: wOffParam (f64 wOff)
+#   offset 128 + w*16: [poolAddr, workerId] for worker w (1..numWorkers-1)
+#   offset 1280 + w*8: thread handle for worker w
+
+func absF64(v: f64) -> f64:
+    if v < 0.0 do out 0.0 - v end
+    out v
+end.
+
+func roundToInt8Byte(val: f64) -> int:
+    var q = 0
+    if val >= 0.0 do
+        q = (val + 0.5) as int
+    else
+        q = (val - 0.5) as int
+    end
+    if q > 127 do q = 127 end
+    if q < -127 do q = -127 end
+    out q and 0xFF
+end.
+
+func quantizeF64ToQ80:
+    in
+        srcPtr:    ptr
+        srcOff:    int
+        elemCount: int
+        dstAddr:   int
+
+    let blockCount = elemCount / q8BlockElems
+    var b = 0
+    when b < blockCount loop
+        let
+            elemBase = srcOff + b * q8BlockElems
+            blkAddr  = dstAddr + b * q8BlockBytes
+        var
+            maxAbs: f64 = 0.0
+            i = 0
+        when i < q8BlockElems loop
+            let a = absF64(native_load of (f64)(srcPtr, elemBase + i))
+            if a > maxAbs do maxAbs = a end
+            i = i + 1
+        end
+
+        let scale = maxAbs / 127.0
+        var invScale: f64 = 0.0
+        if scale > 0.0 do invScale = 1.0 / scale end
+        native_store of (f64)(blkAddr as ptr, 0, scale)
+
+        i = 0
+        when i < q8BlockElems loop
+            let v = native_load of (f64)(srcPtr, elemBase + i) * invScale
+            native_write_u8(blkAddr, 8 + i, roundToInt8Byte(v))
+            i = i + 1
+        end
+        b = b + 1
+    end
+end.
+
+# 4-row tiled ARM64 NEON SDOT Q8_0 GEMV over [startRow, endRow)
+func q80SdotMatmulRows:
+    in
+        wAddr:    int
+        xQ8Addr:  int
+        outPtr:   ptr
+        outOff:   int
+        startRow: int
+        endRow:   int
+        nBlocks:  int
+
+    let
+        rowStride = nBlocks * q8BlockBytes
+        endRow4   = endRow - 3
+    var row = startRow
+
+    when row < endRow4 loop
+        let
+            r0 = wAddr + row * rowStride
+            r1 = r0 + rowStride
+            r2 = r1 + rowStride
+            r3 = r2 + rowStride
+        var
+            acc0: f64 = 0.0
+            acc1: f64 = 0.0
+            acc2: f64 = 0.0
+            acc3: f64 = 0.0
+            b = 0
+        when b < nBlocks loop
+            let
+                bOff = b * q8BlockBytes
+                xBlk = xQ8Addr + bOff
+                xData = xBlk + 8
+                xScale = native_load of (f64)(xBlk as ptr, 0)
+                w0 = r0 + bOff
+                w1 = r1 + bOff
+                w2 = r2 + bOff
+                w3 = r3 + bOff
+                d0 = native_sdot_i8x32(w0 + 8, xData)
+                d1 = native_sdot_i8x32(w1 + 8, xData)
+                d2 = native_sdot_i8x32(w2 + 8, xData)
+                d3 = native_sdot_i8x32(w3 + 8, xData)
+            acc0 = acc0 + (d0 as f64) * (native_load of (f64)(w0 as ptr, 0) * xScale)
+            acc1 = acc1 + (d1 as f64) * (native_load of (f64)(w1 as ptr, 0) * xScale)
+            acc2 = acc2 + (d2 as f64) * (native_load of (f64)(w2 as ptr, 0) * xScale)
+            acc3 = acc3 + (d3 as f64) * (native_load of (f64)(w3 as ptr, 0) * xScale)
+            b = b + 1
+        end
+        native_store of (f64)(outPtr, outOff + row, acc0)
+        native_store of (f64)(outPtr, outOff + row + 1, acc1)
+        native_store of (f64)(outPtr, outOff + row + 2, acc2)
+        native_store of (f64)(outPtr, outOff + row + 3, acc3)
+        row = row + 4
+    end
+
+    when row < endRow loop
+        let rBase = wAddr + row * rowStride
+        var
+            acc: f64 = 0.0
+            b = 0
+        when b < nBlocks loop
+            let
+                bOff = b * q8BlockBytes
+                xBlk = xQ8Addr + bOff
+                wBlk = rBase + bOff
+                dot = native_sdot_i8x32(wBlk + 8, xBlk + 8)
+            acc = acc + (dot as f64) * (native_load of (f64)(wBlk as ptr, 0) * native_load of (f64)(xBlk as ptr, 0))
+            b = b + 1
+        end
+        native_store of (f64)(outPtr, outOff + row, acc)
+        row = row + 1
+    end
+end.
+
+func f64MatmulRows:
+    in
+        state:    ptr
+        outOff:   int
+        xOff:     int
+        wBase:    ptr
+        wOff:     int
+        n:        int
+        startRow: int
+        endRow:   int
+
+    let n4 = n - 3
+    var i = startRow
+    when i < endRow loop
+        let rowBase = wOff + i * n
+        var
+            s0: f64 = 0.0
+            s1: f64 = 0.0
+            s2: f64 = 0.0
+            s3: f64 = 0.0
+            j = 0
+        when j < n4 loop
+            s0 = s0 + native_load of (f64)(wBase, rowBase + j) * native_load of (f64)(state, xOff + j)
+            s1 = s1 + native_load of (f64)(wBase, rowBase + j + 1) * native_load of (f64)(state, xOff + j + 1)
+            s2 = s2 + native_load of (f64)(wBase, rowBase + j + 2) * native_load of (f64)(state, xOff + j + 2)
+            s3 = s3 + native_load of (f64)(wBase, rowBase + j + 3) * native_load of (f64)(state, xOff + j + 3)
+            j = j + 4
+        end
+        var total = (s0 + s1) + (s2 + s3)
+        when j < n loop
+            total = total + native_load of (f64)(wBase, rowBase + j) * native_load of (f64)(state, xOff + j)
+            j = j + 1
+        end
+        native_store of (f64)(state, outOff + i, total)
+        i = i + 1
+    end
+end.
+
+func runWorkerSlice(poolAddr: int, workerId: int):
+    let
+        numWorkers = native_read_i64(poolAddr, 24)
+        kind       = native_read_i64(poolAddr, 56)
+        wAddr      = native_read_i64(poolAddr, 64)
+        xAddr      = native_read_i64(poolAddr, 72)
+        outPtr     = native_read_i64(poolAddr, 80) as ptr
+        outOff     = native_read_i64(poolAddr, 88)
+        nParam     = native_read_i64(poolAddr, 96)
+        dParam     = native_read_i64(poolAddr, 104)
+        wOffParam  = native_read_i64(poolAddr, 112)
+        startRow   = (dParam * workerId) / numWorkers
+        endRow     = (dParam * (workerId + 1)) / numWorkers
+
+    if endRow <= startRow do out end
+    if kind == 1 do
+        q80SdotMatmulRows(wAddr, xAddr, outPtr, outOff, startRow, endRow, nParam)
+    else
+        f64MatmulRows(outPtr, outOff, xAddr, wAddr as ptr, wOffParam, nParam, startRow, endRow)
+    end
+end.
+
+func _barrierWorkerLoop(argAddr: int) -> int:
+    let
+        poolAddr = native_read_i64(argAddr, 0)
+        workerId = native_read_i64(argAddr, 8)
+        mtx      = native_read_i64(poolAddr, 0)
+        cvWork   = native_read_i64(poolAddr, 8)
+    var lastGen = 0
+
+    when true loop
+        # Spin-wait briefly between tokens for sub-microsecond wakeup; sleep only when idle
+        var spins = 0
+        when native_atomic_i64_load(poolAddr + 32, 4) == lastGen & native_atomic_i64_load(poolAddr + 48, 4) == 0 & spins < 200000 loop
+            spins = spins + 1
+        end
+
+        if native_atomic_i64_load(poolAddr + 32, 4) == lastGen & native_atomic_i64_load(poolAddr + 48, 4) == 0 do
+            native_mutex_lock(mtx)
+            native_atomic_i64_fetch_add(poolAddr + 120, 1, 4)
+            when native_atomic_i64_load(poolAddr + 32, 4) == lastGen & native_atomic_i64_load(poolAddr + 48, 4) == 0 loop
+                native_condvar_wait(cvWork, mtx)
+            end
+            native_atomic_i64_fetch_add(poolAddr + 120, -1, 4)
+            native_mutex_unlock(mtx)
+        end
+
+        if native_atomic_i64_load(poolAddr + 48, 4) != 0 do
+            out 0
+        end
+
+        lastGen = native_atomic_i64_load(poolAddr + 32, 4)
+        runWorkerSlice(poolAddr, workerId)
+        native_atomic_i64_fetch_add(poolAddr + 40, 1, 4)
+    end
+    out 0
+end.
+
+func initWorkerPool(poolAddr: int, numWorkers: int):
+    var workers = numWorkers
+    if workers < 1 do workers = 1 end
+    if workers > 64 do workers = 64 end
+
+    native_write_i64(poolAddr, 24, workers)
+    native_atomic_i64_store(poolAddr + 32, 0, 4)
+    native_atomic_i64_store(poolAddr + 40, 0, 4)
+    native_atomic_i64_store(poolAddr + 48, 0, 4)
+    native_atomic_i64_store(poolAddr + 120, 0, 4)
+
+    if workers <= 1 do out end
+
+    let
+        mtx    = native_mutex_create()
+        cvWork = native_condvar_create()
+        cvDone = native_condvar_create()
+    native_write_i64(poolAddr, 0, mtx)
+    native_write_i64(poolAddr, 8, cvWork)
+    native_write_i64(poolAddr, 16, cvDone)
+
+    var w = 1
+    when w < workers loop
+        let argSlot = poolAddr + 128 + w * 16
+        native_write_i64(argSlot, 0, poolAddr)
+        native_write_i64(argSlot, 8, w)
+        let handle = native_thread_spawn(_barrierWorkerLoop as int, argSlot)
+        native_write_i64(poolAddr, 1280 + w * 8, handle)
+        w = w + 1
+    end
+end.
+
+func shutdownWorkerPool(poolAddr: int):
+    let workers = native_read_i64(poolAddr, 24)
+    if workers <= 1 do out end
+
+    let
+        mtx    = native_read_i64(poolAddr, 0)
+        cvWork = native_read_i64(poolAddr, 8)
+        cvDone = native_read_i64(poolAddr, 16)
+
+    native_mutex_lock(mtx)
+    native_atomic_i64_store(poolAddr + 48, 1, 4)
+    native_condvar_broadcast(cvWork)
+    native_mutex_unlock(mtx)
+
+    var w = 1
+    when w < workers loop
+        let handle = native_read_i64(poolAddr, 1280 + w * 8)
+        if handle != 0 do native_thread_join(handle) end
+        w = w + 1
+    end
+
+    native_condvar_destroy(cvDone)
+    native_condvar_destroy(cvWork)
+    native_mutex_destroy(mtx)
+end.
+
+func dispatchPoolJob(poolAddr: int):
+    let
+        workers = native_read_i64(poolAddr, 24)
+        numBg   = workers - 1
+        mtx     = native_read_i64(poolAddr, 0)
+        cvWork  = native_read_i64(poolAddr, 8)
+        nextGen = native_atomic_i64_load(poolAddr + 32, 4) + 1
+
+    native_atomic_i64_store(poolAddr + 40, 0, 4)
+    native_atomic_i64_store(poolAddr + 32, nextGen, 4)
+
+    if native_atomic_i64_load(poolAddr + 120, 4) > 0 do
+        native_mutex_lock(mtx)
+        native_condvar_broadcast(cvWork)
+        native_mutex_unlock(mtx)
+    end
+
+    # Main thread runs slice 0 concurrently with background workers
+    runWorkerSlice(poolAddr, 0)
+
+    when native_atomic_i64_load(poolAddr + 40, 4) < numBg loop
+        native_thread_yield()
+    end
+end.
+
+func matmulQ80Parallel:
+    in
+        state:      ptr
+        outOff:     int
+        xOff:       int
+        xQ8Addr:    int
+        wQ8Addr:    int
+        n:          int
+        d:          int
+        poolAddr:   int
+        numWorkers: int
+
+    quantizeF64ToQ80(state, xOff, n, xQ8Addr)
+    let nBlocks = n / q8BlockElems
+
+    if numWorkers <= 1 || d < 2048 do
+        q80SdotMatmulRows(wQ8Addr, xQ8Addr, state, outOff, 0, d, nBlocks)
+        out
+    end
+
+    native_write_i64(poolAddr, 56, 1)
+    native_write_i64(poolAddr, 64, wQ8Addr)
+    native_write_i64(poolAddr, 72, xQ8Addr)
+    native_write_i64(poolAddr, 80, state as int)
+    native_write_i64(poolAddr, 88, outOff)
+    native_write_i64(poolAddr, 96, nBlocks)
+    native_write_i64(poolAddr, 104, d)
+    dispatchPoolJob(poolAddr)
+end.
+
+func matmulF64Parallel:
+    in
+        state:      ptr
+        outOff:     int
+        xOff:       int
+        wBase:      ptr
+        wOff:       int
+        n:          int
+        d:          int
+        poolAddr:   int
+        numWorkers: int
+
+    if numWorkers <= 1 || d < 512 do
+        f64MatmulRows(state, outOff, xOff, wBase, wOff, n, 0, d)
+        out
+    end
+
+    native_write_i64(poolAddr, 56, 2)
+    native_write_i64(poolAddr, 64, wBase as int)
+    native_write_i64(poolAddr, 72, xOff)
+    native_write_i64(poolAddr, 80, state as int)
+    native_write_i64(poolAddr, 88, outOff)
+    native_write_i64(poolAddr, 96, n)
+    native_write_i64(poolAddr, 104, d)
+    native_write_i64(poolAddr, 112, wOff)
+    dispatchPoolJob(poolAddr)
+end.
+
+export quantizeF64ToQ80, q80SdotMatmulRows, matmulQ80Parallel
+export f64MatmulRows, matmulF64Parallel
+export initWorkerPool, shutdownWorkerPool

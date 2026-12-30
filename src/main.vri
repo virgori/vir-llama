@@ -1,0 +1,329 @@
+##
+ * examples/ai/vir_llama/main.vri — Pure Vir v4.0 CPU-only Llama-2 CLI Runner
+ * ==========================================================================
+ * Runs pretrained `llama2.c` checkpoints (e.g. `stories15M.bin` + `tokenizer.bin`)
+ * on CPU with zero Python, zero PyTorch, zero LLVM, and zero manual malloc/free.
+ *
+ * Acceleration modes:
+ *   - q8  (default): Q8_0 block quantization + hardware ARM64 NEON SDOT + ThreadPool
+ *   - f64          : exact IEEE-754 FP64 parity mode + ThreadPool
+ *
+ * Usage:
+ *   ./vir_llama [checkpoint.bin] [tokenizer.bin] [steps] [prompt] [mode:q8|f64] [threads]
+ ##
+
+import mmapReadOnly, mmapAnonymous, mmapClose, Mmap from os.mmap
+import sys_open, sys_lseek, sys_close,
+       VIR_O_RDONLY, PROT_READ, PROT_WRITE from syscall
+import Result, Success, Failure from result
+import time from time
+import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets,
+       f32BitsToF64Bits, computeWeightOffsets, computeQ8WeightOffsets,
+       computeStateOffsets from llama.model
+import quantizeF64ToQ80, initWorkerPool, shutdownWorkerPool from llama.q8
+import forwardToken, argmaxLogits from llama.transformer
+import indexTokenizer, encodePrompt, printDecodedToken from llama.tokenizer
+
+func parsePositiveInt(text: int) -> int:
+    if text == 0 || native_read_u8(text, 0) == 0 do out -1 end
+    var
+        value = 0
+        index = 0
+    when native_read_u8(text, index) != 0 loop
+        let digit = native_read_u8(text, index) - 48
+        if digit < 0 || digit > 9 do out -1 end
+        value = value * 10 + digit
+        index = index + 1
+    end
+    out value
+end.
+
+func isF64Mode(text: int) -> int:
+    if text == 0 do out 0 end
+    # "f64" = [102, 54, 52, 0]
+    if native_read_u8(text, 0) == 102 & native_read_u8(text, 1) == 54 & native_read_u8(text, 2) == 52 & native_read_u8(text, 3) == 0 do
+        out 1
+    end
+    out 0
+end.
+
+func packAllQ8Weights:
+    in
+        cfg:        &ModelConfig
+        wo:         &WeightOffsets
+        q8o:        &Q8WeightOffsets
+        wPtr:       ptr
+        q8BaseAddr: int
+
+    let
+        dim = cfg.dim
+        hiddenDim = cfg.hiddenDim
+        kvDim = (dim * cfg.kvHeadCount) / cfg.headCount
+        nLayers = cfg.layerCount
+
+    quantizeF64ToQ80(wPtr, wo.wq, nLayers * dim * dim, q8BaseAddr + q8o.wq)
+    quantizeF64ToQ80(wPtr, wo.wk, nLayers * dim * kvDim, q8BaseAddr + q8o.wk)
+    quantizeF64ToQ80(wPtr, wo.wv, nLayers * dim * kvDim, q8BaseAddr + q8o.wv)
+    quantizeF64ToQ80(wPtr, wo.wo, nLayers * dim * dim, q8BaseAddr + q8o.wo)
+    quantizeF64ToQ80(wPtr, wo.w1, nLayers * dim * hiddenDim, q8BaseAddr + q8o.w1)
+    quantizeF64ToQ80(wPtr, wo.w2, nLayers * hiddenDim * dim, q8BaseAddr + q8o.w2)
+    quantizeF64ToQ80(wPtr, wo.w3, nLayers * dim * hiddenDim, q8BaseAddr + q8o.w3)
+    quantizeF64ToQ80(wPtr, wo.wcls, cfg.vocabSize * dim, q8BaseAddr + q8o.wcls)
+end.
+
+func executeGeneration:
+    in
+        modelAddr:  int
+        tokAddr:    int
+        modelSize:  int
+        steps:      int
+        promptAddr: int
+        useQ8:      int
+        numWorkers: int
+
+    let
+        rawPtr = modelAddr as ptr
+        rawVocab = native_load of (i32)(rawPtr, 5)
+    var
+        sharedWeights = 1
+        vocabSize = rawVocab
+    if rawVocab < 0 do
+        sharedWeights = 0
+        vocabSize = 0 - rawVocab
+    end
+
+    let
+        dim         = native_load of (i32)(rawPtr, 0)
+        hiddenDim   = native_load of (i32)(rawPtr, 1)
+        layerCount  = native_load of (i32)(rawPtr, 2)
+        headCount   = native_load of (i32)(rawPtr, 3)
+        kvHeadCount = native_load of (i32)(rawPtr, 4)
+        seqLen      = native_load of (i32)(rawPtr, 6)
+        cfg = ModelConfig(
+            dim:           dim,
+            hiddenDim:     hiddenDim,
+            layerCount:    layerCount,
+            headCount:     headCount,
+            kvHeadCount:   kvHeadCount,
+            vocabSize:     vocabSize,
+            seqLen:        seqLen,
+            sharedWeights: sharedWeights
+        )
+    var maxSteps = steps
+    if maxSteps <= 0 || maxSteps > seqLen do
+        maxSteps = seqLen
+    end
+
+    let
+        wo = computeWeightOffsets(&cfg)
+        q8o = computeQ8WeightOffsets(&cfg)
+        so = computeStateOffsets(&cfg)
+        logitsOff = so.logits
+        poolOff = so.taskCtx
+        scratchOff = so.scratch
+        totalElems = so.totalElems
+        q8TotalBytes = q8o.totalBytes
+        nWeights = (modelSize - 28) / 4
+
+    var q8AllocBytes = 4096
+    if useQ8 == 1 do q8AllocBytes = q8TotalBytes + 4096 end
+
+    let
+        wMapRes = mmapAnonymous(nWeights * 8, PROT_READ or PROT_WRITE)
+        q8MapRes = mmapAnonymous(q8AllocBytes, PROT_READ or PROT_WRITE)
+        sMapRes = mmapAnonymous(totalElems * 8, PROT_READ or PROT_WRITE)
+        tMetaRes = mmapAnonymous(vocabSize * 24 + 4096, PROT_READ or PROT_WRITE)
+
+    case wMapRes
+        Failure(ew): out 3
+        Success(wm):
+            var wMap = wm
+            case q8MapRes
+                Failure(eq):
+                    mmapClose(wMap)
+                    out 3
+                Success(qm):
+                    var q8Map = qm
+                    case sMapRes
+                        Failure(es):
+                            mmapClose(q8Map)
+                            mmapClose(wMap)
+                            out 3
+                        Success(sm):
+                            var sMap = sm
+                            case tMetaRes
+                                Failure(et):
+                                    mmapClose(sMap)
+                                    mmapClose(q8Map)
+                                    mmapClose(wMap)
+                                    out 3
+                                Success(tmm):
+                                    var tokMetaMap = tmm
+                                    let
+                                        wPtr = wMap.addr as ptr
+                                        q8BaseAddr = q8Map.addr
+                                        statePtr = sMap.addr as ptr
+                                        tokMetaPtr = tokMetaMap.addr as ptr
+                                        tokBase = tokAddr
+
+                                    let loadTimer = time.timer("load")
+                                    var wi = 0
+                                    when wi < nWeights loop
+                                        let u32 = native_load of (u32)(rawPtr, 7 + wi)
+                                        native_store of (i64)(wPtr, wi, f32BitsToF64Bits(u32))
+                                        wi = wi + 1
+                                    end
+                                    if useQ8 == 1 do
+                                        packAllQ8Weights(&cfg, &wo, &q8o, wPtr, q8BaseAddr)
+                                    end
+                                    let loadMs = time.timerMs(loadTimer)
+
+                                    indexTokenizer(tokBase, tokMetaPtr, vocabSize)
+
+                                    let
+                                        promptTokPtr = (tokMetaMap.addr + vocabSize * 24) as ptr
+                                        poolAddr     = sMap.addr + poolOff * 8
+                                        scratchAddr  = sMap.addr + scratchOff * 8
+                                        numPromptToks = encodePrompt(tokBase, tokMetaPtr, vocabSize, promptAddr, promptTokPtr)
+
+                                    initWorkerPool(poolAddr, numWorkers)
+                                    var
+                                        token = native_load of (i64)(promptTokPtr, 0)
+                                        pos = 0
+                                        genTimer = time.timer("gen")
+                                        timerStarted = false
+
+                                    when pos < maxSteps loop
+                                        forwardToken(&cfg, &wo, &q8o, &so, wPtr, q8BaseAddr, statePtr, useQ8, numWorkers, token, pos)
+
+                                        var nextToken = 0
+                                        if pos < numPromptToks - 1 do
+                                            nextToken = native_load of (i64)(promptTokPtr, pos + 1)
+                                        else
+                                            nextToken = argmaxLogits(statePtr, logitsOff, vocabSize)
+                                        end
+
+                                        pos = pos + 1
+                                        if nextToken == 1 do break end
+
+                                        printDecodedToken(tokBase, tokMetaPtr, scratchAddr, token, nextToken)
+                                        token = nextToken
+
+                                        if !timerStarted do
+                                            genTimer = time.timer("gen")
+                                            timerStarted = true
+                                        end
+                                    end
+
+                                    shutdownWorkerPool(poolAddr)
+
+                                    let
+                                        elapsedUs = time.timerNs(genTimer) / 1000
+                                        generated = pos - 1
+                                    var tokPerSecMilli = 0
+                                    if elapsedUs > 0 & generated > 0 do
+                                        tokPerSecMilli = (generated * 1000000000) / elapsedUs
+                                    end
+                                    let
+                                        wholeTps = tokPerSecMilli / 1000
+                                        fracTps  = tokPerSecMilli mod 1000
+
+                                    var modeLabel = "q8_neon_sdot"
+                                    if useQ8 == 0 do modeLabel = "f64_exact" end
+
+                                    print ""
+                                    print "achieved tok/s: $wholeTps.$fracTps ($generated tokens in $elapsedUs us, mode=$modeLabel, threads=$numWorkers, load=$loadMs ms)"
+
+                                    mmapClose(tokMetaMap)
+                            end
+                            mmapClose(sMap)
+                    end
+                    mmapClose(q8Map)
+            end
+            mmapClose(wMap)
+    end
+    out 0
+end.
+
+func runLlama:
+    in
+        modelPath:  string
+        tokPath:    string
+        steps:      int
+        promptAddr: int
+        useQ8:      int
+        numWorkers: int
+
+    let
+        modelFd = sys_open(modelPath as int, VIR_O_RDONLY, 0)
+        tokFd   = sys_open(tokPath as int, VIR_O_RDONLY, 0)
+    if modelFd < 0 do
+        print "vir_llama: failed to open checkpoint: $modelPath"
+        out 1
+    end
+    if tokFd < 0 do
+        sys_close(modelFd)
+        print "vir_llama: failed to open tokenizer: $tokPath"
+        out 1
+    end
+
+    let
+        modelSize = sys_lseek(modelFd, 0, 2)
+        tokSize   = sys_lseek(tokFd, 0, 2)
+    sys_lseek(modelFd, 0, 0)
+    sys_lseek(tokFd, 0, 0)
+
+    var exitCode = 0
+    let modelMapRes = mmapReadOnly(modelFd, modelSize)
+    case modelMapRes
+        Failure(e1):
+            print "vir_llama: mmap checkpoint failed"
+            exitCode = 2
+        Success(mm):
+            var modelMap = mm
+            let tokMapRes = mmapReadOnly(tokFd, tokSize)
+            case tokMapRes
+                Failure(e2):
+                    print "vir_llama: mmap tokenizer failed"
+                    exitCode = 2
+                Success(tm):
+                    var tokMap = tm
+                    exitCode = executeGeneration(modelMap.addr, tokMap.addr, modelSize, steps, promptAddr, useQ8, numWorkers)
+                    mmapClose(tokMap)
+            end
+            mmapClose(modelMap)
+    end
+
+    sys_close(tokFd)
+    sys_close(modelFd)
+    out exitCode
+end.
+
+func main() -> int:
+    var
+        modelPath  = "models/stories15M.bin"
+        tokPath    = "models/tokenizer.bin"
+        steps      = 128
+        prompt     = "Once upon a time"
+        useQ8      = 1
+        numWorkers = 4
+
+    let argc = arg_count()
+    if argc > 1 do modelPath = get_arg(1) end
+    if argc > 2 do tokPath = get_arg(2) end
+    if argc > 3 do
+        let parsed = parsePositiveInt(get_arg(3) as int)
+        if parsed > 0 do steps = parsed end
+    end
+    if argc > 4 do prompt = get_arg(4) end
+    if argc > 5 do
+        if isF64Mode(get_arg(5) as int) == 1 do useQ8 = 0 end
+    end
+    if argc > 6 do
+        let t = parsePositiveInt(get_arg(6) as int)
+        if t >= 1 & t <= 64 do numWorkers = t end
+    end
+
+    let promptAddr = prompt as int
+    out runLlama(modelPath, tokPath, steps, promptAddr, useQ8, numWorkers)
+end.

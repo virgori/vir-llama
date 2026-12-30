@@ -1,0 +1,258 @@
+##
+ * examples/ai/vir_llama/tokenizer.vri — SentencePiece BPE encode & decode
+ ##
+
+import sys_write, STDOUT_FD from syscall
+import f32BitsToF64Bits from llama.model
+
+func hexDigit(ch: int) -> int:
+    if ch >= 48 & ch <= 57 do out ch - 48 end
+    if ch >= 65 & ch <= 70 do out ch - 55 end
+    if ch >= 97 & ch <= 102 do out ch - 87 end
+    out -1
+end.
+
+func cstrLen(addr: int) -> int:
+    if addr == 0 do out 0 end
+    var n = 0
+    when native_read_u8(addr, n) != 0 loop
+        n = n + 1
+    end
+    out n
+end.
+
+func bytesEqual:
+    in
+        addrA: int
+        lenA:  int
+        addrB: int
+        lenB:  int
+
+    if lenA != lenB do out false end
+    var i = 0
+    when i < lenA loop
+        if native_read_u8(addrA, i) != native_read_u8(addrB, i) do out false end
+        i = i + 1
+    end
+    out true
+end.
+
+func bytesEqualConcat:
+    in
+        addrA: int
+        lenA:  int
+        addrB: int
+        lenB:  int
+        cand:  int
+        cLen:  int
+
+    if lenA + lenB != cLen do out false end
+    var i = 0
+    when i < lenA loop
+        if native_read_u8(addrA, i) != native_read_u8(cand, i) do out false end
+        i = i + 1
+    end
+    var j = 0
+    when j < lenB loop
+        if native_read_u8(addrB, j) != native_read_u8(cand, lenA + j) do out false end
+        j = j + 1
+    end
+    out true
+end.
+
+func indexTokenizer:
+    in
+        tokBase:    int
+        tokMetaPtr: ptr
+        vocabSize:  int
+
+    var
+        tCur = 4
+        tid = 0
+    when tid < vocabSize loop
+        let
+            scoreBits = native_load of (u32)((tokBase + tCur) as ptr, 0)
+            pieceLen  = native_load of (i32)((tokBase + tCur + 4) as ptr, 0)
+        native_store of (i64)(tokMetaPtr, tid * 3, tCur + 8)
+        native_store of (i64)(tokMetaPtr, tid * 3 + 1, pieceLen)
+        native_store of (i64)(tokMetaPtr, tid * 3 + 2, f32BitsToF64Bits(scoreBits))
+        tCur = tCur + 8 + pieceLen
+        tid = tid + 1
+    end
+end.
+
+func findTokenBytes:
+    in
+        tokBase:   int
+        tokMeta:   ptr
+        vocabSize: int
+        needle:    int
+        needleLen: int
+
+    var id = 0
+    when id < vocabSize loop
+        let tLen = native_load of (i64)(tokMeta, id * 3 + 1)
+        if tLen == needleLen do
+            let tOff = native_load of (i64)(tokMeta, id * 3)
+            if bytesEqual(tokBase + tOff, tLen, needle, needleLen) do
+                out id
+            end
+        end
+        id = id + 1
+    end
+    out -1
+end.
+
+func findMergedToken:
+    in
+        tokBase:   int
+        tokMeta:   ptr
+        vocabSize: int
+        leftId:    int
+        rightId:   int
+
+    let
+        leftOff  = native_load of (i64)(tokMeta, leftId * 3)
+        leftLen  = native_load of (i64)(tokMeta, leftId * 3 + 1)
+        rightOff = native_load of (i64)(tokMeta, rightId * 3)
+        rightLen = native_load of (i64)(tokMeta, rightId * 3 + 1)
+        wantLen  = leftLen + rightLen
+
+    var id = 0
+    when id < vocabSize loop
+        let tLen = native_load of (i64)(tokMeta, id * 3 + 1)
+        if tLen == wantLen do
+            let tOff = native_load of (i64)(tokMeta, id * 3)
+            if bytesEqualConcat(tokBase + leftOff, leftLen, tokBase + rightOff, rightLen, tokBase + tOff, tLen) do
+                out id
+            end
+        end
+        id = id + 1
+    end
+    out -1
+end.
+
+func encodePrompt:
+    in
+        tokBase:    int
+        tokMeta:    ptr
+        vocabSize:  int
+        promptAddr: int
+        outTokens:  ptr
+
+    let promptLen = cstrLen(promptAddr)
+    var count = 0
+
+    # BOS token = 1
+    native_store of (i64)(outTokens, count, 1)
+    count = count + 1
+
+    if promptLen > 0 do
+        let spaceStr = " "
+        let dummyId = findTokenBytes(tokBase, tokMeta, vocabSize, spaceStr as int, 1)
+        if dummyId >= 0 do
+            native_store of (i64)(outTokens, count, dummyId)
+            count = count + 1
+        end
+    end
+
+    var pos = 0
+    when pos < promptLen loop
+        var cpLen = 1
+        let b0 = native_read_u8(promptAddr, pos)
+        if (b0 and 0xE0) == 0xC0 do cpLen = 2
+        eif (b0 and 0xF0) == 0xE0 do cpLen = 3
+        eif (b0 and 0xF8) == 0xF0 do cpLen = 4 end
+        if pos + cpLen > promptLen do cpLen = promptLen - pos end
+
+        let id = findTokenBytes(tokBase, tokMeta, vocabSize, promptAddr + pos, cpLen)
+        if id >= 0 do
+            native_store of (i64)(outTokens, count, id)
+            count = count + 1
+        else
+            var bIdx = 0
+            when bIdx < cpLen loop
+                native_store of (i64)(outTokens, count, native_read_u8(promptAddr, pos + bIdx) + 3)
+                count = count + 1
+                bIdx = bIdx + 1
+            end
+        end
+        pos = pos + cpLen
+    end
+
+    var merging = true
+    when merging loop
+        var
+            bestScore: f64 = -10000000000.0
+            bestId  = -1
+            bestIdx = -1
+            i = 0
+        when i < count - 1 loop
+            let
+                leftId  = native_load of (i64)(outTokens, i)
+                rightId = native_load of (i64)(outTokens, i + 1)
+                merged  = findMergedToken(tokBase, tokMeta, vocabSize, leftId, rightId)
+            if merged >= 0 do
+                let score = native_load of (f64)(tokMeta, merged * 3 + 2)
+                if score > bestScore do
+                    bestScore = score
+                    bestId = merged
+                    bestIdx = i
+                end
+            end
+            i = i + 1
+        end
+
+        if bestIdx == -1 do
+            merging = false
+        else
+            native_store of (i64)(outTokens, bestIdx, bestId)
+            var shift = bestIdx + 1
+            when shift < count - 1 loop
+                native_store of (i64)(outTokens, shift, native_load of (i64)(outTokens, shift + 1))
+                shift = shift + 1
+            end
+            count = count - 1
+        end
+    end
+
+    out count
+end.
+
+func printDecodedToken:
+    in
+        tokBase:     int
+        tokMeta:     ptr
+        scratchAddr: int
+        prevToken:   int
+        token:       int
+
+    var
+        tOff = native_load of (i64)(tokMeta, token * 3)
+        tLen = native_load of (i64)(tokMeta, token * 3 + 1)
+    if tLen <= 0 do out end
+
+    if prevToken == 1 & native_read_u8(tokBase + tOff, 0) == 32 do
+        tOff = tOff + 1
+        tLen = tLen - 1
+    end
+    if tLen <= 0 do out end
+
+    if tLen == 6 & native_read_u8(tokBase + tOff, 0) == 60 & native_read_u8(tokBase + tOff, 1) == 48 & native_read_u8(tokBase + tOff, 2) == 120 & native_read_u8(tokBase + tOff, 5) == 62 do
+        let
+            hi = hexDigit(native_read_u8(tokBase + tOff, 3))
+            lo = hexDigit(native_read_u8(tokBase + tOff, 4))
+        if hi >= 0 & lo >= 0 do
+            let byteVal = (hi shl 4) or lo
+            if (byteVal >= 32 & byteVal <= 126) || byteVal == 10 || byteVal == 9 do
+                native_write_u8(scratchAddr, 0, byteVal)
+                sys_write(STDOUT_FD, scratchAddr, 1)
+            end
+            out
+        end
+    end
+
+    sys_write(STDOUT_FD, tokBase + tOff, tLen)
+end.
+
+export indexTokenizer, encodePrompt, printDecodedToken

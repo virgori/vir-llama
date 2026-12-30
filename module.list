@@ -1,0 +1,7 @@
+# Module registry for vir-llama (Pure Vir v4.0 CPU-only Llama-2 Engine)
+root = src
+llama.model = model.vri
+llama.q8 = q8_kernel.vri
+llama.transformer = transformer.vri
+llama.tokenizer = tokenizer.vri
+llama.main = main.vri
