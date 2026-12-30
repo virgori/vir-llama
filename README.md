@@ -48,19 +48,24 @@ To keep comparisons strictly apples-to-apples, **Unquantized Float** and **Quant
 - Against a **fair 4-way unrolled C `-O3` baseline** (`274.9 tok/s`), single-threaded Vir (`168.1 tok/s`) is `~1.63×` slower — while streaming **2× the memory bandwidth** (`f64` 8 B/weight vs C's `f32` 4 B/weight) and compiling with **zero LLVM**.
 - Under `-O3 -ffast-math`, Clang auto-vectorizes `f32x4` NEON FMA (`725.7 tok/s`), which `virc` does not yet emit for scalar dot-product loops (tracked in `VIRC-ISS-0426`).
 
-### B. Quantized Q8_0 (`int8` + ARM64 NEON `SDOT`)
+### B. Quantized Q8_0 (`int8`, `GS = 32` — Apples-to-Apples vs `llama2.c` `runq.c`)
 
-*(Note: Q8_0 reduces weight precision to 8-bit integers and uses hardware `SDOT`, so it is **not** an apples-to-apples precision comparison against FP32 `run.c` above.)*
+*(Compared directly against Karpathy's [`runq.c`](https://github.com/karpathy/llama2.c/blob/master/runq.c) using the exact same `GS = 32` Q8_0 block quantization — not against FP32 `run.c` above.)*
 
-| Engine | Precision & Kernel | Threads | Median (`tok/s`) | Peak (`tok/s`) | Startup Load | Output |
-|---|---|---:|---:|---:|---:|---|
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` (4-row tiled) | 1 | **`936.98`** | `950.12` | ~250 ms | Coherent Q8_0 |
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` + barrier pool | 4 | **`1,037.39`** | **`1,055.35`** | ~250 ms | Coherent Q8_0 |
+| Engine | Precision & Kernel | Threads | Median (`tok/s`) | Peak (`tok/s`) | Parity vs `runq.c` |
+|---|---|---:|---:|---:|---|
+| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` (4-row) | 1 | **`857.97`** | `947.37` | **`EXACT-Q8`** |
+| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` + barrier pool | 4 | **`1,008.38`** | `1,041.85` | **`EXACT-Q8`** |
+| C (`llama2.c` `runq.c` unmodified) | `clang -O3`, Q8_0 (`GS=32`) | 1 | `1,076.27` | `1,144.14` | `EXACT-Q8` (Ref) |
+| C (`llama2.c` `runq.c` unmodified) | `clang -O3 -ffast-math -mcpu=native` | 1 | `1,209.52` | `1,233.01` | `EXACT-Q8` |
+| C (`runq.c` + NEON `vdotq_s32` 4-row) | `clang -O3 -mcpu=native` (hand-tuned SIMD) | 1 | `1,867.65` | `1,984.38` | `q8-alt` |
 
-**Honest engineering notes (Q8_0 mode):**
-- **Startup quantization cost:** Decoding `stories15M.bin` (`f32`) via `binary.decodeF32LeToF64` and quantizing all 15.2M weights to Q8_0 in RAM takes ~`250 ms` once at startup (excluded from `tok/s`, matching `llama2.c` timing conventions).
-- **Precision divergence:** Q8_0 matches `f32`/`f64` token-for-token for the first 5 sentences, then diverges into a coherent alternate continuation due to 8-bit quantization rounding.
-- **Heterogeneous core scaling:** On Apple M2 (4 Performance + 4 Efficiency cores), `threads=4` saturates the P-cores (`1,037.4 tok/s` median). Static equal partitioning across `threads=8` waits on slower E-cores and regresses throughput.
+**Honest engineering breakdown (Q8_0 mode):**
+- **100% Exact `runq.c` parity (`EXACT-Q8`):** Both 1T and 4T `vir-llama` Q8_0 modes produce **100% character-for-character identical output** to Karpathy's `runq.c` (`GS=32`).
+- **True apples-to-apples speed:** On 1 thread, zero-LLVM Vir (`858.0 tok/s`) reaches **~80% of unmodified `runq.c` (`clang -O3`, `1,076.3 tok/s`)** (`1.25×` gap), and is **`2.18×` slower** than hand-tuned C NEON `vdotq_s32` (`1,867.7 tok/s`).
+- **Why C `vdotq_s32` is ~2.18× faster on 1T:** Hand-tuned C loads activation registers (`x0`/`x1`) **once** and reuses them across all 4 rows, whereas Vir's 1-row `native_sdot_i8x32(w, x)` intrinsic reloads `x` 4 times per block; `runq.c` also stores `f32` scales (`36 B/block`) and runs RMSNorm/Attention/RoPE/SwiGLU in `f32` vs Vir's `f64` (`40 B/block`) — both tracked in `VIRC-ISS-0426`.
+- **Startup quantization cost:** Decoding `stories15M.bin` (`f32`) via `binary.decodeF32LeToF64` and quantizing 15.2M weights to Q8_0 takes ~`250 ms` once at startup (excluded from `tok/s`, matching `llama2.c`).
+- **Heterogeneous core scaling:** On Apple M2 (4 Performance + 4 Efficiency cores), `threads=4` saturates P-cores cleanly (`1,008 tok/s` median); static equal partitioning at `threads=8` waits on E-cores and regresses throughput.
 
 ---
 
