@@ -3,9 +3,9 @@
  ##
 
 import sqrt, exp, sin, cos, pow, sqrtF32, expF32, sinF32, cosF32, powF32 from math
-import q80QuantizeF32 from math.tensor_q8_0
+import q80QuantizeF32Soa from math.tensor_q8_0
 import ThreadPool from thread.pool
-import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets, q8BytesForElements from llama.model
+import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets, q8ScaleBytesForElements from llama.model
 import matmulQ80Parallel, matmulF32Parallel, matmulF64Parallel from llama.q8
 
 func rmsNormF32:
@@ -367,17 +367,19 @@ func dispatchMatmul:
         state:          ptr
         outputOffset:   int
         inputOffset:    int
-        inputQ8Addr:    int
+        inputQAddr:     int
+        inputSAddr:     int
         weights:        ptr
         weightOffset:   int
-        weightQ8Addr:   int
+        weightQAddr:    int
+        weightSAddr:    int
         width:          int
         rows:           int
         contextAddress: int
         workerCount:    int
 
     if mode == 1 do
-        matmulQ80Parallel(pool, state, outputOffset, inputQ8Addr, weightQ8Addr, width, rows, contextAddress, workerCount)
+        matmulQ80Parallel(pool, state, outputOffset, inputQAddr, inputSAddr, weightQAddr, weightSAddr, width, rows, contextAddress, workerCount)
     eif mode == 2 do
         matmulF32Parallel(pool, state, outputOffset, inputOffset, weights, weightOffset, width, rows, contextAddress, workerCount)
     else
@@ -410,11 +412,18 @@ func forwardToken:
         scaleFactor = 1.0 / sqrt(headSize as f64)
         embeddingRow = weightOffsets.tokenEmbedding + token * dim
         stateAddr = state as int
-        inputQ8Addr = stateAddr + stateOffsets.quantizedAct * 8
+        inputQAddr = stateAddr + stateOffsets.quantizedAct * 8
         contextAddress = stateAddr + stateOffsets.dispatchCtx * 8
-        queryLayerBytes = q8BytesForElements(dim * dim)
-        keyLayerBytes = q8BytesForElements(dim * kvDim)
-        ffnLayerBytes = q8BytesForElements(dim * hiddenDim)
+        queryLayerQBytes = dim * dim
+        queryLayerSBytes = q8ScaleBytesForElements(dim * dim)
+        keyLayerQBytes = dim * kvDim
+        keyLayerSBytes = q8ScaleBytesForElements(dim * kvDim)
+        ffnLayerQBytes = dim * hiddenDim
+        ffnLayerSBytes = q8ScaleBytesForElements(dim * hiddenDim)
+
+    var maxWidth = dim
+    if hiddenDim > maxWidth do maxWidth = hiddenDim end
+    let inputSAddr = inputQAddr + maxWidth
 
     var useFloat32 = 1
     if mode == 0 do useFloat32 = 0 end
@@ -447,11 +456,11 @@ func forwardToken:
 
         # Quantize shared normalized input ONCE for Q/K/V projections (matches runq.c)
         if mode == 1 do
-            q80QuantizeF32(state, stateOffsets.branch, dim, inputQ8Addr)
+            q80QuantizeF32Soa(state, stateOffsets.branch, dim, inputQAddr, inputSAddr)
         end
-        dispatchMatmul(pool, mode, state, stateOffsets.query, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.queryWeight + layer * dim * dim, q8BaseAddr + q8Offsets.queryWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, keyOffset, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.keyWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, valueOffset, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.valueWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.query, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.queryWeight + layer * dim * dim, q8BaseAddr + q8Offsets.queryQ + layer * queryLayerQBytes, q8BaseAddr + q8Offsets.queryS + layer * queryLayerSBytes, dim, dim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, keyOffset, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.keyWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.keyQ + layer * keyLayerQBytes, q8BaseAddr + q8Offsets.keyS + layer * keyLayerSBytes, dim, kvDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, valueOffset, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.valueWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.valueQ + layer * keyLayerQBytes, q8BaseAddr + q8Offsets.valueS + layer * keyLayerSBytes, dim, kvDim, contextAddress, workerCount)
 
         if useFloat32 == 1 do
             applyRopeAndAttentionF32(config, stateOffsets, state, layerOffset, keyOffset, position, dim, kvDim, kvGroupSize, headSize, scaleFactor)
@@ -460,9 +469,9 @@ func forwardToken:
         end
 
         if mode == 1 do
-            q80QuantizeF32(state, stateOffsets.branch, dim, inputQ8Addr)
+            q80QuantizeF32Soa(state, stateOffsets.branch, dim, inputQAddr, inputSAddr)
         end
-        dispatchMatmul(pool, mode, state, stateOffsets.branchSecond, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.outputWeight + layer * dim * dim, q8BaseAddr + q8Offsets.outputWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.branchSecond, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.outputWeight + layer * dim * dim, q8BaseAddr + q8Offsets.outputQ + layer * queryLayerQBytes, q8BaseAddr + q8Offsets.outputS + layer * queryLayerSBytes, dim, dim, contextAddress, workerCount)
 
         if useFloat32 == 1 do
             addResidualF32(state, stateOffsets.activation, stateOffsets.branchSecond, dim)
@@ -474,10 +483,10 @@ func forwardToken:
 
         # Quantize shared normalized input ONCE for gate (w1) and up (w3) projections
         if mode == 1 do
-            q80QuantizeF32(state, stateOffsets.branch, dim, inputQ8Addr)
+            q80QuantizeF32Soa(state, stateOffsets.branch, dim, inputQAddr, inputSAddr)
         end
-        dispatchMatmul(pool, mode, state, stateOffsets.hidden, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.gateWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, stateOffsets.hiddenSecond, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.upWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.hidden, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.gateWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.gateQ + layer * ffnLayerQBytes, q8BaseAddr + q8Offsets.gateS + layer * ffnLayerSBytes, dim, hiddenDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.hiddenSecond, stateOffsets.branch, inputQAddr, inputSAddr, weights, weightOffsets.upWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.upQ + layer * ffnLayerQBytes, q8BaseAddr + q8Offsets.upS + layer * ffnLayerSBytes, dim, hiddenDim, contextAddress, workerCount)
 
         if useFloat32 == 1 do
             applySwigluF32(state, stateOffsets.hidden, stateOffsets.hiddenSecond, hiddenDim)
@@ -486,9 +495,9 @@ func forwardToken:
         end
 
         if mode == 1 do
-            q80QuantizeF32(state, stateOffsets.hidden, hiddenDim, inputQ8Addr)
+            q80QuantizeF32Soa(state, stateOffsets.hidden, hiddenDim, inputQAddr, inputSAddr)
         end
-        dispatchMatmul(pool, mode, state, stateOffsets.branch, stateOffsets.hidden, inputQ8Addr, weights, weightOffsets.downWeight + layer * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight + layer * ffnLayerBytes, hiddenDim, dim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.branch, stateOffsets.hidden, inputQAddr, inputSAddr, weights, weightOffsets.downWeight + layer * hiddenDim * dim, q8BaseAddr + q8Offsets.downQ + layer * ffnLayerQBytes, q8BaseAddr + q8Offsets.downS + layer * ffnLayerSBytes, hiddenDim, dim, contextAddress, workerCount)
         if useFloat32 == 1 do
             addResidualF32(state, stateOffsets.activation, stateOffsets.branch, dim)
         else
@@ -504,9 +513,9 @@ func forwardToken:
         rmsNormF64(state, stateOffsets.activation, stateOffsets.activation, weights, weightOffsets.rmsFinal, dim)
     end
     if mode == 1 do
-        q80QuantizeF32(state, stateOffsets.activation, dim, inputQ8Addr)
+        q80QuantizeF32Soa(state, stateOffsets.activation, dim, inputQAddr, inputSAddr)
     end
-    dispatchMatmul(pool, mode, state, stateOffsets.logits, stateOffsets.activation, inputQ8Addr, weights, weightOffsets.classifier, q8BaseAddr + q8Offsets.classifier, dim, config.vocabSize, contextAddress, workerCount)
+    dispatchMatmul(pool, mode, state, stateOffsets.logits, stateOffsets.activation, inputQAddr, inputSAddr, weights, weightOffsets.classifier, q8BaseAddr + q8Offsets.classifierQ, q8BaseAddr + q8Offsets.classifierS, dim, config.vocabSize, contextAddress, workerCount)
 end.
 
 func argmaxLogits:

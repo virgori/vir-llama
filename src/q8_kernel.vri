@@ -8,12 +8,12 @@ import ThreadPool,
        thread_pool_submit as poolSubmit,
        thread_pool_wait_all as poolWaitAll from thread.pool
 import Q80_BLOCK_ELEMENTS as q80BlockElements,
-       Q80_F32_BLOCK_BYTES as q80BlockBytes,
-       q80GemvSdotF32ToF32Rows from math.tensor_q8_0
+       q80GemvSdotSoaF32ToF32Rows from math.tensor_q8_0
 
 # Cache-line-isolated shared dispatch context (256 bytes at contextAddress):
-#   CL0 (0..71):  kind(0), weightAddr(8), inputAddr(16), outputPtr(24), outputOffset(32),
-#                 innerCount(40), rowCount(48), weightOffset(56), chunkRows(64)
+#   CL0 (0..87):  kind(0), weightAddr(8), inputAddr(16), outputPtr(24), outputOffset(32),
+#                 innerCount(40), rowCount(48), weightOffset(56), chunkRows(64),
+#                 weightScaleAddr(72), inputScaleAddr(80)
 #   CL1 (128):    nextRow (atomic dynamic chunk-stealing cursor)
 
 func f32MatmulRows:
@@ -89,10 +89,11 @@ func stealChunksWorker(contextAddress: int):
         outputOffset = native_read_i64(contextAddress, 32)
         innerCount   = native_read_i64(contextAddress, 40)
         rowCount     = native_read_i64(contextAddress, 48)
-        weightOffset = native_read_i64(contextAddress, 56)
-        chunkRows    = native_read_i64(contextAddress, 64)
-        cursorAddr   = contextAddress + 128
-        rowStride    = innerCount * q80BlockBytes
+        weightOffset    = native_read_i64(contextAddress, 56)
+        chunkRows       = native_read_i64(contextAddress, 64)
+        weightScaleAddr = native_read_i64(contextAddress, 72)
+        inputScaleAddr  = native_read_i64(contextAddress, 80)
+        cursorAddr      = contextAddress + 128
 
     when true loop
         let startRow = atomicFetchAdd(cursorAddr, chunkRows, 4)
@@ -101,7 +102,7 @@ func stealChunksWorker(contextAddress: int):
         if endRow > rowCount do endRow = rowCount end
 
         if kind == 1 do
-            q80GemvSdotF32ToF32Rows(weightAddr, rowStride, inputAddr, outputPtr, outputOffset, startRow, endRow, innerCount)
+            q80GemvSdotSoaF32ToF32Rows(weightAddr, weightScaleAddr, inputAddr, inputScaleAddr, outputPtr, outputOffset, startRow, endRow, innerCount)
         eif kind == 3 do
             f32MatmulRows(outputPtr, outputOffset, inputAddr, weightAddr as ptr, weightOffset, innerCount, startRow, endRow)
         else
@@ -133,32 +134,34 @@ func matmulQ80Parallel:
     ref
         pool: ThreadPool
     in
-        state:          ptr
-        outputOffset:   int
-        inputQ8Addr:    int
-        weightQ8Addr:   int
-        width:          int
-        rows:           int
-        contextAddress: int
-        workerCount:    int
+        state:           ptr
+        outputOffset:    int
+        inputQAddr:      int
+        inputSAddr:      int
+        weightQAddr:     int
+        weightSAddr:     int
+        width:           int
+        rows:            int
+        contextAddress:  int
+        workerCount:     int
 
-    let
-        blockCount = width / q80BlockElements
-        rowStride  = blockCount * q80BlockBytes
+    let blockCount = width / q80BlockElements
 
     if workerCount <= 1 || rows < 2048 do
-        q80GemvSdotF32ToF32Rows(weightQ8Addr, rowStride, inputQ8Addr, state, outputOffset, 0, rows, blockCount)
+        q80GemvSdotSoaF32ToF32Rows(weightQAddr, weightSAddr, inputQAddr, inputSAddr, state, outputOffset, 0, rows, blockCount)
         out
     end
 
     native_write_i64(contextAddress, 0, 1)
-    native_write_i64(contextAddress, 8, weightQ8Addr)
-    native_write_i64(contextAddress, 16, inputQ8Addr)
+    native_write_i64(contextAddress, 8, weightQAddr)
+    native_write_i64(contextAddress, 16, inputQAddr)
     native_write_i64(contextAddress, 24, state as int)
     native_write_i64(contextAddress, 32, outputOffset)
     native_write_i64(contextAddress, 40, blockCount)
     native_write_i64(contextAddress, 48, rows)
     native_write_i64(contextAddress, 64, 256)
+    native_write_i64(contextAddress, 72, weightSAddr)
+    native_write_i64(contextAddress, 80, inputSAddr)
     dispatchPool(pool, contextAddress, workerCount)
 end.
 

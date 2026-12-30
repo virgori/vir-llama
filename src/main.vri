@@ -21,7 +21,7 @@ import sys_open as sysOpen, sys_lseek as sysSeek, sys_close as sysClose,
        VIR_O_RDONLY as openReadOnly, PROT_READ as protRead, PROT_WRITE as protWrite from syscall
 import Result, Success, Failure from result
 import BinaryReader, decodeF32LeToF64 from binary
-import q80QuantizeF32 from math.tensor_q8_0
+import q80QuantizeF32Soa from math.tensor_q8_0
 import ThreadPool,
        thread_pool_new as threadPoolNew,
        thread_pool_shutdown as threadPoolShutdown from thread.pool
@@ -75,14 +75,14 @@ func packAllQ8WeightsFromF32:
         kvDim = (dim * config.kvHeadCount) / config.headCount
         layers = config.layerCount
 
-    q80QuantizeF32(weightsFloat, weightOffsets.queryWeight, layers * dim * dim, q8BaseAddr + q8Offsets.queryWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.keyWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.valueWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.outputWeight, layers * dim * dim, q8BaseAddr + q8Offsets.outputWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.gateWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.downWeight, layers * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.upWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight)
-    q80QuantizeF32(weightsFloat, weightOffsets.classifier, config.vocabSize * dim, q8BaseAddr + q8Offsets.classifier)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.queryWeight, layers * dim * dim, q8BaseAddr + q8Offsets.queryQ, q8BaseAddr + q8Offsets.queryS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.keyWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.keyQ, q8BaseAddr + q8Offsets.keyS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.valueWeight, layers * dim * kvDim, q8BaseAddr + q8Offsets.valueQ, q8BaseAddr + q8Offsets.valueS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.outputWeight, layers * dim * dim, q8BaseAddr + q8Offsets.outputQ, q8BaseAddr + q8Offsets.outputS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.gateWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.gateQ, q8BaseAddr + q8Offsets.gateS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.downWeight, layers * hiddenDim * dim, q8BaseAddr + q8Offsets.downQ, q8BaseAddr + q8Offsets.downS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.upWeight, layers * dim * hiddenDim, q8BaseAddr + q8Offsets.upQ, q8BaseAddr + q8Offsets.upS)
+    q80QuantizeF32Soa(weightsFloat, weightOffsets.classifier, config.vocabSize * dim, q8BaseAddr + q8Offsets.classifierQ, q8BaseAddr + q8Offsets.classifierS)
 end.
 
 func unwrapInt(result: Result) -> int:

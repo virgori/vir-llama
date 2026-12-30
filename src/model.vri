@@ -3,7 +3,7 @@
  ##
 
 import Q80_BLOCK_ELEMENTS as q80BlockElements,
-       Q80_F32_BLOCK_BYTES as q80BlockBytes from math.tensor_q8_0
+       Q80_F32_SCALE_BYTES as q80ScaleBytes from math.tensor_q8_0
 
 entity ModelConfig:
     dim:           int
@@ -32,14 +32,22 @@ entity WeightOffsets:
 end.
 
 entity Q8WeightOffsets:
-    queryWeight:  int
-    keyWeight:    int
-    valueWeight:  int
-    outputWeight: int
-    gateWeight:   int
-    downWeight:   int
-    upWeight:     int
-    classifier:   int
+    queryQ:       int
+    queryS:       int
+    keyQ:         int
+    keyS:         int
+    valueQ:       int
+    valueS:       int
+    outputQ:      int
+    outputS:      int
+    gateQ:        int
+    gateS:        int
+    downQ:        int
+    downS:        int
+    upQ:          int
+    upS:          int
+    classifierQ:  int
+    classifierS:  int
     totalBytes:   int
 end.
 
@@ -60,8 +68,16 @@ entity StateOffsets:
     totalElems:   int
 end.
 
-func q8BytesForElements(elementCount: int) -> int:
-    out (elementCount / q80BlockElements) * q80BlockBytes
+func align64(n: int) -> int:
+    out ((n + 63) / 64) * 64
+end.
+
+func q8ScaleBytesForElements(elementCount: int) -> int:
+    out (elementCount / q80BlockElements) * q80ScaleBytes
+end.
+
+func q8SoaBytesForElements(elementCount: int) -> int:
+    out align64(elementCount + q8ScaleBytesForElements(elementCount))
 end.
 
 func computeWeightOffsets(config: &ModelConfig) -> WeightOffsets:
@@ -115,32 +131,52 @@ func computeQ8WeightOffsets(config: &ModelConfig) -> Q8WeightOffsets:
     let
         kvDim = (config.dim * config.kvHeadCount) / config.headCount
         layers = config.layerCount
+        qElems = layers * config.dim * config.dim
+        kvElems = layers * config.dim * kvDim
+        ffnElems = layers * config.dim * config.hiddenDim
+        clsElems = config.vocabSize * config.dim
     var byteOffset = 0
-    let queryWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * config.dim)
-    let keyWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * kvDim)
-    let valueWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * kvDim)
-    let outputWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * config.dim)
-    let gateWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * config.hiddenDim)
-    let downWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.hiddenDim * config.dim)
-    let upWeight = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(layers * config.dim * config.hiddenDim)
-    let classifier = byteOffset
-    byteOffset = byteOffset + q8BytesForElements(config.vocabSize * config.dim)
+    let queryQ = byteOffset
+    let queryS = byteOffset + qElems
+    byteOffset = byteOffset + q8SoaBytesForElements(qElems)
+    let keyQ = byteOffset
+    let keyS = byteOffset + kvElems
+    byteOffset = byteOffset + q8SoaBytesForElements(kvElems)
+    let valueQ = byteOffset
+    let valueS = byteOffset + kvElems
+    byteOffset = byteOffset + q8SoaBytesForElements(kvElems)
+    let outputQ = byteOffset
+    let outputS = byteOffset + qElems
+    byteOffset = byteOffset + q8SoaBytesForElements(qElems)
+    let gateQ = byteOffset
+    let gateS = byteOffset + ffnElems
+    byteOffset = byteOffset + q8SoaBytesForElements(ffnElems)
+    let downQ = byteOffset
+    let downS = byteOffset + ffnElems
+    byteOffset = byteOffset + q8SoaBytesForElements(ffnElems)
+    let upQ = byteOffset
+    let upS = byteOffset + ffnElems
+    byteOffset = byteOffset + q8SoaBytesForElements(ffnElems)
+    let classifierQ = byteOffset
+    let classifierS = byteOffset + clsElems
+    byteOffset = byteOffset + q8SoaBytesForElements(clsElems)
     out Q8WeightOffsets(
-        queryWeight: queryWeight,
-        keyWeight: keyWeight,
-        valueWeight: valueWeight,
-        outputWeight: outputWeight,
-        gateWeight: gateWeight,
-        downWeight: downWeight,
-        upWeight: upWeight,
-        classifier: classifier,
+        queryQ: queryQ,
+        queryS: queryS,
+        keyQ: keyQ,
+        keyS: keyS,
+        valueQ: valueQ,
+        valueS: valueS,
+        outputQ: outputQ,
+        outputS: outputS,
+        gateQ: gateQ,
+        gateS: gateS,
+        downQ: downQ,
+        downS: downS,
+        upQ: upQ,
+        upS: upS,
+        classifierQ: classifierQ,
+        classifierS: classifierS,
         totalBytes: byteOffset
     )
 end.
@@ -149,7 +185,7 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
     let kvDim = (config.dim * config.kvHeadCount) / config.headCount
     var maxWidth = config.dim
     if config.hiddenDim > maxWidth do maxWidth = config.hiddenDim end
-    let quantizedSlots = (q8BytesForElements(maxWidth) + 7) / 8 + 8
+    let quantizedSlots = (q8SoaBytesForElements(maxWidth) + 7) / 8 + 8
 
     var offset = 0
     let activation = offset
@@ -172,6 +208,7 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
     offset = offset + config.layerCount * config.sequenceLimit * kvDim
     let valueCache = offset
     offset = offset + config.layerCount * config.sequenceLimit * kvDim
+    offset = ((offset + 3) / 4) * 4
     let quantizedAct = offset
     offset = offset + quantizedSlots
     let dispatchCtx = offset
@@ -197,5 +234,5 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
 end.
 
 export ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets
-export q8BytesForElements
+export q8ScaleBytesForElements, q8SoaBytesForElements
 export computeWeightOffsets, computeQ8WeightOffsets, computeStateOffsets
