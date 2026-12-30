@@ -32,17 +32,19 @@ entity WeightOffsets:
 end.
 
 entity Q8WeightOffsets:
-    queryWeight: int
-    keyWeight:   int
-    valueWeight: int
+    queryWeight:  int
+    keyWeight:    int
+    valueWeight:  int
     outputWeight: int
-    gateWeight:  int
-    downWeight:  int
-    upWeight:    int
-    classifier:  int
-    totalBytes:  int
+    gateWeight:   int
+    downWeight:   int
+    upWeight:     int
+    classifier:   int
+    totalBytes:   int
 end.
 
+# Offsets in 4-byte (f32) elements for activation buffers, plus aligned 8-byte (f64)
+# scratch regions for Q8_0 4-row SDOT output, quantized activations, and ThreadPool dispatch.
 entity StateOffsets:
     activation:   int
     branch:       int
@@ -54,8 +56,8 @@ entity StateOffsets:
     logits:       int
     keyCache:     int
     valueCache:   int
+    q8OutF64:     int
     quantizedAct: int
-    floatAct:     int
     dispatchCtx:  int
     scratch:      int
     totalElems:   int
@@ -150,9 +152,7 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
     let kvDim = (config.dim * config.kvHeadCount) / config.headCount
     var maxWidth = config.dim
     if config.hiddenDim > maxWidth do maxWidth = config.hiddenDim end
-    let
-        quantizedSlots = (q8BytesForElements(maxWidth) + 7) / 8 + 8
-        floatSlots = (maxWidth + 1) / 2 + 8
+    let quantizedSlots = (q8BytesForElements(maxWidth) + 7) / 8 + 8
 
     var offset = 0
     let activation = offset
@@ -175,10 +175,10 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
     offset = offset + config.layerCount * config.sequenceLimit * kvDim
     let valueCache = offset
     offset = offset + config.layerCount * config.sequenceLimit * kvDim
+    let q8OutF64 = offset
+    offset = offset + config.vocabSize
     let quantizedAct = offset
     offset = offset + quantizedSlots
-    let floatAct = offset
-    offset = offset + floatSlots
     let dispatchCtx = offset
     offset = offset + 64
     let scratch = offset
@@ -194,8 +194,8 @@ func computeStateOffsets(config: &ModelConfig) -> StateOffsets:
         logits: logits,
         keyCache: keyCache,
         valueCache: valueCache,
+        q8OutF64: q8OutF64,
         quantizedAct: quantizedAct,
-        floatAct: floatAct,
         dispatchCtx: dispatchCtx,
         scratch: scratch,
         totalElems: offset

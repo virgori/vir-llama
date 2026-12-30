@@ -1,5 +1,5 @@
 ##
- * examples/ai/vir_llama/transformer.vri — Llama-2 Forward Pass (Q8_0 SDOT, NEON FP32 & FP64)
+ * examples/ai/vir_llama/transformer.vri — Llama-2 Forward Pass (f32 State for Q8_0 & FP32; f64 Exact)
  ##
 
 import sqrt, exp, sin, cos, pow from math
@@ -7,7 +7,7 @@ import ThreadPool from thread.pool
 import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets, q8BytesForElements from llama.model
 import matmulQ80Parallel, matmulF32Parallel, matmulF64Parallel from llama.q8
 
-func rmsNorm:
+func rmsNormF32:
     in
         state:        ptr
         outputOffset: int
@@ -15,7 +15,33 @@ func rmsNorm:
         weights:      ptr
         weightOffset: int
         size:         int
-        floatWeights: int
+
+    var
+        sumSquares: f64 = 0.0
+        j = 0
+    when j < size loop
+        sumSquares = sumSquares + native_load of (f32)(state, inputOffset + j) * native_load of (f32)(state, inputOffset + j)
+        j = j + 1
+    end
+    let scale = 1.0 / sqrt(sumSquares / (size as f64) + 0.00001)
+    j = 0
+    when j < size loop
+        let
+            inputValue = native_load of (f32)(state, inputOffset + j)
+            weightValue = native_load of (f32)(weights, weightOffset + j)
+        native_store of (f32)(state, outputOffset + j, weightValue * (scale * inputValue))
+        j = j + 1
+    end
+end.
+
+func rmsNormF64:
+    in
+        state:        ptr
+        outputOffset: int
+        inputOffset:  int
+        weights:      ptr
+        weightOffset: int
+        size:         int
 
     var
         sumSquares: f64 = 0.0
@@ -27,26 +53,48 @@ func rmsNorm:
     end
     let scale = 1.0 / sqrt(sumSquares / (size as f64) + 0.00001)
     j = 0
-    if floatWeights == 1 do
-        when j < size loop
-            let
-                inputValue = native_load of (f64)(state, inputOffset + j)
-                weightValue = native_load of (f32)(weights, weightOffset + j)
-            native_store of (f64)(state, outputOffset + j, weightValue * (scale * inputValue))
-            j = j + 1
-        end
-    else
-        when j < size loop
-            let
-                inputValue = native_load of (f64)(state, inputOffset + j)
-                weightValue = native_load of (f64)(weights, weightOffset + j)
-            native_store of (f64)(state, outputOffset + j, weightValue * (scale * inputValue))
-            j = j + 1
-        end
+    when j < size loop
+        let
+            inputValue = native_load of (f64)(state, inputOffset + j)
+            weightValue = native_load of (f64)(weights, weightOffset + j)
+        native_store of (f64)(state, outputOffset + j, weightValue * (scale * inputValue))
+        j = j + 1
     end
 end.
 
-func softmax:
+func softmaxF32:
+    in
+        buffer: ptr
+        offset: int
+        size:   int
+
+    var
+        maxValue = native_load of (f32)(buffer, offset)
+        i = 1
+    when i < size loop
+        let value = native_load of (f32)(buffer, offset + i)
+        if value > maxValue do maxValue = value end
+        i = i + 1
+    end
+
+    var total: f64 = 0.0
+    i = 0
+    when i < size loop
+        let weight = exp(native_load of (f32)(buffer, offset + i) - maxValue)
+        native_store of (f32)(buffer, offset + i, weight)
+        total = total + weight
+        i = i + 1
+    end
+
+    let inverseTotal = 1.0 / total
+    i = 0
+    when i < size loop
+        native_store of (f32)(buffer, offset + i, native_load of (f32)(buffer, offset + i) * inverseTotal)
+        i = i + 1
+    end
+end.
+
+func softmaxF64:
     in
         buffer: ptr
         offset: int
@@ -78,7 +126,90 @@ func softmax:
     end
 end.
 
-func applyRopeAndAttention:
+func applyRopeAndAttentionF32:
+    in
+        config:       &ModelConfig
+        offsets:      &StateOffsets
+        state:        ptr
+        layerOffset:  int
+        keyOffset:    int
+        position:     int
+        dim:          int
+        kvDim:        int
+        kvGroupSize:  int
+        headSize:     int
+        scaleFactor:  f64
+
+    var i = 0
+    when i < dim loop
+        let
+            headDim = i mod headSize
+            frequency = 1.0 / pow(10000.0, (headDim as f64) / (headSize as f64))
+            angle = (position as f64) * frequency
+            cosAngle = cos(angle)
+            sinAngle = sin(angle)
+            q0 = native_load of (f32)(state, offsets.query + i)
+            q1 = native_load of (f32)(state, offsets.query + i + 1)
+        native_store of (f32)(state, offsets.query + i, q0 * cosAngle - q1 * sinAngle)
+        native_store of (f32)(state, offsets.query + i + 1, q0 * sinAngle + q1 * cosAngle)
+        if i < kvDim do
+            let
+                k0 = native_load of (f32)(state, keyOffset + i)
+                k1 = native_load of (f32)(state, keyOffset + i + 1)
+            native_store of (f32)(state, keyOffset + i, k0 * cosAngle - k1 * sinAngle)
+            native_store of (f32)(state, keyOffset + i + 1, k0 * sinAngle + k1 * cosAngle)
+        end
+        i = i + 2
+    end
+
+    var head = 0
+    when head < config.headCount loop
+        let
+            queryHead = offsets.query + head * headSize
+            attentionHead = offsets.attention + head * config.sequenceLimit
+            kvHead = (head / kvGroupSize) * headSize
+            branchHead = offsets.branch + head * headSize
+
+        var step = 0
+        when step <= position loop
+            let keyStep = offsets.keyCache + layerOffset + step * kvDim + kvHead
+            var
+                score: f64 = 0.0
+                dimIndex = 0
+            when dimIndex < headSize loop
+                score = score + native_load of (f32)(state, queryHead + dimIndex) * native_load of (f32)(state, keyStep + dimIndex)
+                dimIndex = dimIndex + 1
+            end
+            native_store of (f32)(state, attentionHead + step, score * scaleFactor)
+            step = step + 1
+        end
+
+        softmaxF32(state, attentionHead, position + 1)
+
+        var dimIndex = 0
+        when dimIndex < headSize loop
+            native_store of (f32)(state, branchHead + dimIndex, 0.0)
+            dimIndex = dimIndex + 1
+        end
+
+        step = 0
+        when step <= position loop
+            let
+                valueStep = offsets.valueCache + layerOffset + step * kvDim + kvHead
+                weight = native_load of (f32)(state, attentionHead + step)
+            dimIndex = 0
+            when dimIndex < headSize loop
+                let previous = native_load of (f32)(state, branchHead + dimIndex)
+                native_store of (f32)(state, branchHead + dimIndex, previous + weight * native_load of (f32)(state, valueStep + dimIndex))
+                dimIndex = dimIndex + 1
+            end
+            step = step + 1
+        end
+        head = head + 1
+    end
+end.
+
+func applyRopeAndAttentionF64:
     in
         config:       &ModelConfig
         offsets:      &StateOffsets
@@ -136,7 +267,7 @@ func applyRopeAndAttention:
             step = step + 1
         end
 
-        softmax(state, attentionHead, position + 1)
+        softmaxF64(state, attentionHead, position + 1)
 
         var dimIndex = 0
         when dimIndex < headSize loop
@@ -161,7 +292,22 @@ func applyRopeAndAttention:
     end
 end.
 
-func addResidual:
+func addResidualF32:
+    in
+        state:        ptr
+        targetOffset: int
+        sourceOffset: int
+        size:         int
+
+    var i = 0
+    when i < size loop
+        let sum = native_load of (f32)(state, targetOffset + i) + native_load of (f32)(state, sourceOffset + i)
+        native_store of (f32)(state, targetOffset + i, sum)
+        i = i + 1
+    end
+end.
+
+func addResidualF64:
     in
         state:        ptr
         targetOffset: int
@@ -176,7 +322,25 @@ func addResidual:
     end
 end.
 
-func applySwiglu:
+func applySwigluF32:
+    in
+        state:        ptr
+        firstOffset:  int
+        secondOffset: int
+        hiddenDim:    int
+
+    var i = 0
+    when i < hiddenDim loop
+        let
+            value = native_load of (f32)(state, firstOffset + i)
+            silu = value / (1.0 + exp(0.0 - value))
+            gated = silu * native_load of (f32)(state, secondOffset + i)
+        native_store of (f32)(state, firstOffset + i, gated)
+        i = i + 1
+    end
+end.
+
+func applySwigluF64:
     in
         state:        ptr
         firstOffset:  int
@@ -201,9 +365,10 @@ func dispatchMatmul:
         mode:           int
         state:          ptr
         outputOffset:   int
+        q8OutOffset:    int
+        narrowOutput:   int
         inputOffset:    int
         inputQ8Addr:    int
-        inputFloat:     ptr
         weights:        ptr
         weightOffset:   int
         weightQ8Addr:   int
@@ -213,9 +378,9 @@ func dispatchMatmul:
         workerCount:    int
 
     if mode == 1 do
-        matmulQ80Parallel(pool, state, outputOffset, inputOffset, inputQ8Addr, weightQ8Addr, width, rows, contextAddress, workerCount)
+        matmulQ80Parallel(pool, state, outputOffset, q8OutOffset, narrowOutput, inputOffset, inputQ8Addr, weightQ8Addr, width, rows, contextAddress, workerCount)
     eif mode == 2 do
-        matmulF32Parallel(pool, state, outputOffset, inputOffset, inputFloat, weights, weightOffset, width, rows, contextAddress, workerCount)
+        matmulF32Parallel(pool, state, outputOffset, inputOffset, weights, weightOffset, width, rows, contextAddress, workerCount)
     else
         matmulF64Parallel(pool, state, outputOffset, inputOffset, weights, weightOffset, width, rows, contextAddress, workerCount)
     end
@@ -247,19 +412,19 @@ func forwardToken:
         embeddingRow = weightOffsets.tokenEmbedding + token * dim
         stateAddr = state as int
         inputQ8Addr = stateAddr + stateOffsets.quantizedAct * 8
-        inputFloat = (stateAddr + stateOffsets.floatAct * 8) as ptr
         contextAddress = stateAddr + stateOffsets.dispatchCtx * 8
+        q8OutOffset = stateOffsets.q8OutF64
         queryLayerBytes = q8BytesForElements(dim * dim)
         keyLayerBytes = q8BytesForElements(dim * kvDim)
         ffnLayerBytes = q8BytesForElements(dim * hiddenDim)
 
-    var floatWeights = 1
-    if mode == 0 do floatWeights = 0 end
+    var useFloat32 = 1
+    if mode == 0 do useFloat32 = 0 end
 
     var i = 0
-    if floatWeights == 1 do
+    if useFloat32 == 1 do
         when i < dim loop
-            native_store of (f64)(state, stateOffsets.activation + i, native_load of (f32)(weights, embeddingRow + i))
+            native_store of (f32)(state, stateOffsets.activation + i, native_load of (f32)(weights, embeddingRow + i))
             i = i + 1
         end
     else
@@ -271,36 +436,61 @@ func forwardToken:
 
     var layer = 0
     when layer < config.layerCount loop
-        rmsNorm(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsAttention + layer * dim, dim, floatWeights)
+        if useFloat32 == 1 do
+            rmsNormF32(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsAttention + layer * dim, dim)
+        else
+            rmsNormF64(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsAttention + layer * dim, dim)
+        end
 
         let
             layerOffset = layer * config.sequenceLimit * kvDim
             keyOffset = stateOffsets.keyCache + layerOffset + position * kvDim
             valueOffset = stateOffsets.valueCache + layerOffset + position * kvDim
 
-        dispatchMatmul(pool, mode, state, stateOffsets.query, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.queryWeight + layer * dim * dim, q8BaseAddr + q8Offsets.queryWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, keyOffset, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.keyWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, valueOffset, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.valueWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.query, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.queryWeight + layer * dim * dim, q8BaseAddr + q8Offsets.queryWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, keyOffset, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.keyWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.keyWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, valueOffset, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.valueWeight + layer * dim * kvDim, q8BaseAddr + q8Offsets.valueWeight + layer * keyLayerBytes, dim, kvDim, contextAddress, workerCount)
 
-        applyRopeAndAttention(config, stateOffsets, state, layerOffset, keyOffset, position, dim, kvDim, kvGroupSize, headSize, scaleFactor)
+        if useFloat32 == 1 do
+            applyRopeAndAttentionF32(config, stateOffsets, state, layerOffset, keyOffset, position, dim, kvDim, kvGroupSize, headSize, scaleFactor)
+        else
+            applyRopeAndAttentionF64(config, stateOffsets, state, layerOffset, keyOffset, position, dim, kvDim, kvGroupSize, headSize, scaleFactor)
+        end
 
-        dispatchMatmul(pool, mode, state, stateOffsets.branchSecond, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.outputWeight + layer * dim * dim, q8BaseAddr + q8Offsets.outputWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
-        addResidual(state, stateOffsets.activation, stateOffsets.branchSecond, dim)
+        dispatchMatmul(pool, mode, state, stateOffsets.branchSecond, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.outputWeight + layer * dim * dim, q8BaseAddr + q8Offsets.outputWeight + layer * queryLayerBytes, dim, dim, contextAddress, workerCount)
+        if useFloat32 == 1 do
+            addResidualF32(state, stateOffsets.activation, stateOffsets.branchSecond, dim)
+            rmsNormF32(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsFeedForward + layer * dim, dim)
+        else
+            addResidualF64(state, stateOffsets.activation, stateOffsets.branchSecond, dim)
+            rmsNormF64(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsFeedForward + layer * dim, dim)
+        end
 
-        rmsNorm(state, stateOffsets.branch, stateOffsets.activation, weights, weightOffsets.rmsFeedForward + layer * dim, dim, floatWeights)
-        dispatchMatmul(pool, mode, state, stateOffsets.hidden, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.gateWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
-        dispatchMatmul(pool, mode, state, stateOffsets.hiddenSecond, stateOffsets.branch, inputQ8Addr, inputFloat, weights, weightOffsets.upWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.hidden, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.gateWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.gateWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
+        dispatchMatmul(pool, mode, state, stateOffsets.hiddenSecond, q8OutOffset, 1, stateOffsets.branch, inputQ8Addr, weights, weightOffsets.upWeight + layer * dim * hiddenDim, q8BaseAddr + q8Offsets.upWeight + layer * ffnLayerBytes, dim, hiddenDim, contextAddress, workerCount)
 
-        applySwiglu(state, stateOffsets.hidden, stateOffsets.hiddenSecond, hiddenDim)
+        if useFloat32 == 1 do
+            applySwigluF32(state, stateOffsets.hidden, stateOffsets.hiddenSecond, hiddenDim)
+        else
+            applySwigluF64(state, stateOffsets.hidden, stateOffsets.hiddenSecond, hiddenDim)
+        end
 
-        dispatchMatmul(pool, mode, state, stateOffsets.branch, stateOffsets.hidden, inputQ8Addr, inputFloat, weights, weightOffsets.downWeight + layer * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight + layer * ffnLayerBytes, hiddenDim, dim, contextAddress, workerCount)
-        addResidual(state, stateOffsets.activation, stateOffsets.branch, dim)
+        dispatchMatmul(pool, mode, state, stateOffsets.branch, q8OutOffset, 1, stateOffsets.hidden, inputQ8Addr, weights, weightOffsets.downWeight + layer * hiddenDim * dim, q8BaseAddr + q8Offsets.downWeight + layer * ffnLayerBytes, hiddenDim, dim, contextAddress, workerCount)
+        if useFloat32 == 1 do
+            addResidualF32(state, stateOffsets.activation, stateOffsets.branch, dim)
+        else
+            addResidualF64(state, stateOffsets.activation, stateOffsets.branch, dim)
+        end
 
         layer = layer + 1
     end
 
-    rmsNorm(state, stateOffsets.activation, stateOffsets.activation, weights, weightOffsets.rmsFinal, dim, floatWeights)
-    dispatchMatmul(pool, mode, state, stateOffsets.logits, stateOffsets.activation, inputQ8Addr, inputFloat, weights, weightOffsets.classifier, q8BaseAddr + q8Offsets.classifier, dim, config.vocabSize, contextAddress, workerCount)
+    if useFloat32 == 1 do
+        rmsNormF32(state, stateOffsets.activation, stateOffsets.activation, weights, weightOffsets.rmsFinal, dim)
+    else
+        rmsNormF64(state, stateOffsets.activation, stateOffsets.activation, weights, weightOffsets.rmsFinal, dim)
+    end
+    dispatchMatmul(pool, mode, state, stateOffsets.logits, q8OutOffset, 0, stateOffsets.activation, inputQ8Addr, weights, weightOffsets.classifier, q8BaseAddr + q8Offsets.classifier, dim, config.vocabSize, contextAddress, workerCount)
 end.
 
 func argmaxLogits:
@@ -308,18 +498,32 @@ func argmaxLogits:
         state:        ptr
         logitsOffset: int
         vocabSize:    int
+        useFloat32:   int
 
     var
         bestIndex = 0
-        bestValue = native_load of (f64)(state, logitsOffset)
+        bestValue: f64 = 0.0
         i = 1
-    when i < vocabSize loop
-        let value = native_load of (f64)(state, logitsOffset + i)
-        if value > bestValue do
-            bestValue = value
-            bestIndex = i
+    if useFloat32 == 1 do
+        bestValue = native_load of (f32)(state, logitsOffset)
+        when i < vocabSize loop
+            let value = native_load of (f32)(state, logitsOffset + i)
+            if value > bestValue do
+                bestValue = value
+                bestIndex = i
+            end
+            i = i + 1
         end
-        i = i + 1
+    else
+        bestValue = native_load of (f64)(state, logitsOffset)
+        when i < vocabSize loop
+            let value = native_load of (f64)(state, logitsOffset + i)
+            if value > bestValue do
+                bestValue = value
+                bestIndex = i
+            end
+            i = i + 1
+        end
     end
     out bestIndex
 end.

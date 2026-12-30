@@ -67,62 +67,11 @@ func quantizeF32ToQ80:
     end
 end.
 
-func quantizeF64ToQ80:
-    in
-        source:       ptr
-        sourceOffset: int
-        elementCount: int
-        targetAddr:   int
-
-    let blockCount = elementCount / q80BlockElements
-    var blockIndex = 0
-    when blockIndex < blockCount loop
-        let
-            elementBase = sourceOffset + blockIndex * q80BlockElements
-            blockAddr   = targetAddr + blockIndex * q80BlockBytes
-        var
-            maxAbs: f64 = 0.0
-            i = 0
-        when i < q80BlockElements loop
-            let magnitude = absFloat(native_load of (f64)(source, elementBase + i))
-            if magnitude > maxAbs do maxAbs = magnitude end
-            i = i + 1
-        end
-
-        let scale = maxAbs / 127.0
-        var inverseScale: f64 = 0.0
-        if scale > 0.0 do inverseScale = 1.0 / scale end
-        native_store of (f32)(blockAddr as ptr, 0, scale)
-
-        i = 0
-        when i < q80BlockElements loop
-            let scaled = native_load of (f64)(source, elementBase + i) * inverseScale
-            native_write_u8(blockAddr, q80ScaleBytes + i, roundToInt8Byte(scaled))
-            i = i + 1
-        end
-        blockIndex = blockIndex + 1
-    end
-end.
-
-func packF64ToF32:
-    in
-        source:       ptr
-        sourceOffset: int
-        target:       ptr
-        count:        int
-
-    var i = 0
-    when i < count loop
-        native_store of (f32)(target, i, native_load of (f64)(source, sourceOffset + i))
-        i = i + 1
-    end
-end.
-
 func f32MatmulRows:
     in
         state:        ptr
         outputOffset: int
-        inputFloat:   ptr
+        inputOffset:  int
         weights:      ptr
         weightOffset: int
         width:        int
@@ -136,10 +85,10 @@ func f32MatmulRows:
             sum: f64 = 0.0
             j = 0
         when j < width loop
-            sum = sum + native_load of (f32)(weights, rowBase + j) * native_load of (f32)(inputFloat, j)
+            sum = sum + native_load of (f32)(weights, rowBase + j) * native_load of (f32)(state, inputOffset + j)
             j = j + 1
         end
-        native_store of (f64)(state, outputOffset + row, sum)
+        native_store of (f32)(state, outputOffset + row, sum)
         row = row + 1
     end
 end.
@@ -182,6 +131,21 @@ func f64MatmulRows:
     end
 end.
 
+func narrowF64ToF32:
+    in
+        source:       ptr
+        sourceOffset: int
+        target:       ptr
+        targetOffset: int
+        count:        int
+
+    var i = 0
+    when i < count loop
+        native_store of (f32)(target, targetOffset + i, native_load of (f64)(source, sourceOffset + i))
+        i = i + 1
+    end
+end.
+
 func stealChunksWorker(contextAddress: int):
     let
         kind         = native_read_i64(contextAddress, 0)
@@ -205,7 +169,7 @@ func stealChunksWorker(contextAddress: int):
         if kind == 1 do
             q80GemvSdotF32Rows(weightAddr, rowStride, inputAddr, outputPtr, outputOffset, startRow, endRow, innerCount)
         eif kind == 3 do
-            f32MatmulRows(outputPtr, outputOffset, inputAddr as ptr, weightAddr as ptr, weightOffset, innerCount, startRow, endRow)
+            f32MatmulRows(outputPtr, outputOffset, inputAddr, weightAddr as ptr, weightOffset, innerCount, startRow, endRow)
         else
             f64MatmulRows(outputPtr, outputOffset, inputAddr, weightAddr as ptr, weightOffset, innerCount, startRow, endRow)
         end
@@ -235,6 +199,8 @@ func matmulQ80Parallel:
     in
         state:          ptr
         outputOffset:   int
+        q8OutOffset:    int
+        narrowOutput:   int
         inputOffset:    int
         inputQ8Addr:    int
         weightQ8Addr:   int
@@ -243,13 +209,16 @@ func matmulQ80Parallel:
         contextAddress: int
         workerCount:    int
 
-    quantizeF64ToQ80(state, inputOffset, width, inputQ8Addr)
+    quantizeF32ToQ80(state, inputOffset, width, inputQ8Addr)
     let
         blockCount = width / q80BlockElements
         rowStride  = blockCount * q80BlockBytes
 
     if workerCount <= 1 || rows < 2048 do
-        q80GemvSdotF32Rows(weightQ8Addr, rowStride, inputQ8Addr, state, outputOffset, 0, rows, blockCount)
+        q80GemvSdotF32Rows(weightQ8Addr, rowStride, inputQ8Addr, state, q8OutOffset, 0, rows, blockCount)
+        if narrowOutput == 1 do
+            narrowF64ToF32(state, q8OutOffset, state, outputOffset, rows)
+        end
         out
     end
 
@@ -257,11 +226,14 @@ func matmulQ80Parallel:
     native_write_i64(contextAddress, 8, weightQ8Addr)
     native_write_i64(contextAddress, 16, inputQ8Addr)
     native_write_i64(contextAddress, 24, state as int)
-    native_write_i64(contextAddress, 32, outputOffset)
+    native_write_i64(contextAddress, 32, q8OutOffset)
     native_write_i64(contextAddress, 40, blockCount)
     native_write_i64(contextAddress, 48, rows)
     native_write_i64(contextAddress, 64, 256)
     dispatchPool(pool, contextAddress, workerCount)
+    if narrowOutput == 1 do
+        narrowF64ToF32(state, q8OutOffset, state, outputOffset, rows)
+    end
 end.
 
 func matmulF32Parallel:
@@ -271,7 +243,6 @@ func matmulF32Parallel:
         state:          ptr
         outputOffset:   int
         inputOffset:    int
-        inputFloat:     ptr
         weights:        ptr
         weightOffset:   int
         width:          int
@@ -279,16 +250,14 @@ func matmulF32Parallel:
         contextAddress: int
         workerCount:    int
 
-    packF64ToF32(state, inputOffset, inputFloat, width)
-
     if workerCount <= 1 || rows < 2048 do
-        f32MatmulRows(state, outputOffset, inputFloat, weights, weightOffset, width, 0, rows)
+        f32MatmulRows(state, outputOffset, inputOffset, weights, weightOffset, width, 0, rows)
         out
     end
 
     native_write_i64(contextAddress, 0, 3)
     native_write_i64(contextAddress, 8, weights as int)
-    native_write_i64(contextAddress, 16, inputFloat as int)
+    native_write_i64(contextAddress, 16, inputOffset)
     native_write_i64(contextAddress, 24, state as int)
     native_write_i64(contextAddress, 32, outputOffset)
     native_write_i64(contextAddress, 40, width)
@@ -331,6 +300,6 @@ func matmulF64Parallel:
     dispatchPool(pool, contextAddress, workerCount)
 end.
 
-export quantizeF32ToQ80, quantizeF64ToQ80, matmulQ80Parallel
+export quantizeF32ToQ80, matmulQ80Parallel
 export f32MatmulRows, matmulF32Parallel
 export f64MatmulRows, matmulF64Parallel

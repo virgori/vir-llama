@@ -48,8 +48,8 @@ func parsePositiveInt(text: string) -> int:
 end.
 
 func parseMode(text: string) -> int:
-    if textLib.eq(text, "f64") do out 0 end
-    if textLib.eq(text, "f32") do out 2 end
+    if textLib.equals(text, "f64") do out 0 end
+    if textLib.equals(text, "f32") do out 2 end
     out 1
 end.
 
@@ -136,6 +136,7 @@ func executeGeneration:
         q8Offsets     = computeQ8WeightOffsets(&config)
         stateOffsets  = computeStateOffsets(&config)
         logitsOffset  = stateOffsets.logits
+        q8OutOffset   = stateOffsets.q8OutF64
         scratchOffset = stateOffsets.scratch
         totalElems    = stateOffsets.totalElems
         q8TotalBytes  = q8Offsets.totalBytes
@@ -232,7 +233,13 @@ func executeGeneration:
                                         if position < promptCount - 1 do
                                             nextToken = native_load of (i64)(promptTokens, position + 1)
                                         else
-                                            nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize)
+                                            if mode == 1 do
+                                                nextToken = argmaxLogits(statePtr, q8OutOffset, vocabSize, 0)
+                                            eif mode == 2 do
+                                                nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize, 1)
+                                            else
+                                                nextToken = argmaxLogits(statePtr, logitsOffset, vocabSize, 0)
+                                            end
                                         end
 
                                         position = position + 1
