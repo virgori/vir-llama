@@ -62,35 +62,6 @@ entity StateOffsets:
     totalElems: int
 end.
 
-func f32BitsToF64Bits(bits: int) -> int:
-    let
-        u = bits and 0xFFFFFFFF
-        sign = (u shr 31) and 1
-        exp32 = (u shr 23) and 0xFF
-        mant32 = u and 0x7FFFFF
-    if exp32 == 0 do
-        if mant32 == 0 do out sign shl 63 end
-        var
-            m = mant32
-            e = -126
-        when (m and 0x800000) == 0 loop
-            m = m shl 1
-            e = e - 1
-        end
-        let
-            exp64 = e + 1023
-            mant64 = (m and 0x7FFFFF) shl 29
-        out (sign shl 63) or (exp64 shl 52) or mant64
-    end
-    if exp32 == 255 do
-        out (sign shl 63) or (0x7FF shl 52) or (mant32 shl 29)
-    end
-    let
-        exp64 = exp32 + 896
-        mant64 = mant32 shl 29
-    out (sign shl 63) or (exp64 shl 52) or mant64
-end.
-
 func q8BytesForElems(elemCount: int) -> int:
     out (elemCount / q8BlockElems) * q8BlockBytes
 end.
@@ -230,5 +201,5 @@ end.
 
 export q8BlockElems, q8BlockBytes
 export ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets
-export f32BitsToF64Bits, q8BytesForElems
+export q8BytesForElems
 export computeWeightOffsets, computeQ8WeightOffsets, computeStateOffsets

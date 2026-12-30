@@ -3,7 +3,15 @@
  ##
 
 import sys_write, STDOUT_FD from syscall
-import f32BitsToF64Bits from llama.model
+import Result from result
+import BinaryReader, binaryReaderNew, f32BitsToF64Bits from binary
+
+func _unwrapIntTok(res: Result) -> int:
+    case res
+        Result.Success(v): out v
+        Result.Failure(_): out 0
+    end
+end.
 
 func hexDigit(ch: int) -> int:
     if ch >= 48 & ch <= 57 do out ch - 48 end
@@ -63,20 +71,22 @@ end.
 func indexTokenizer:
     in
         tokBase:    int
+        tokSize:    int
         tokMetaPtr: ptr
         vocabSize:  int
 
-    var
-        tCur = 4
-        tid = 0
+    var reader = binaryReaderNew(tokBase as ptr, tokSize)
+    let _ = reader.advance(4)
+    var tid = 0
     when tid < vocabSize loop
         let
-            scoreBits = native_load of (u32)((tokBase + tCur) as ptr, 0)
-            pieceLen  = native_load of (i32)((tokBase + tCur + 4) as ptr, 0)
-        native_store of (i64)(tokMetaPtr, tid * 3, tCur + 8)
+            scoreBits = _unwrapIntTok(reader.readU32Le())
+            pieceLen  = _unwrapIntTok(reader.readI32Le())
+            pieceOff  = reader.position()
+        native_store of (i64)(tokMetaPtr, tid * 3, pieceOff)
         native_store of (i64)(tokMetaPtr, tid * 3 + 1, pieceLen)
         native_store of (i64)(tokMetaPtr, tid * 3 + 2, f32BitsToF64Bits(scoreBits))
-        tCur = tCur + 8 + pieceLen
+        let _ = reader.advance(pieceLen)
         tid = tid + 1
     end
 end.

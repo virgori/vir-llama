@@ -16,9 +16,10 @@ import mmapReadOnly, mmapAnonymous, mmapClose, Mmap from os.mmap
 import sys_open, sys_lseek, sys_close,
        VIR_O_RDONLY, PROT_READ, PROT_WRITE from syscall
 import Result, Success, Failure from result
+import BinaryReader, binaryReaderNew, decodeF32LeToF64 from binary
 import time from time
 import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets,
-       f32BitsToF64Bits, computeWeightOffsets, computeQ8WeightOffsets,
+       computeWeightOffsets, computeQ8WeightOffsets,
        computeStateOffsets from llama.model
 import quantizeF64ToQ80, initWorkerPool, shutdownWorkerPool from llama.q8
 import forwardToken, argmaxLogits from llama.transformer
@@ -71,19 +72,34 @@ func packAllQ8Weights:
     quantizeF64ToQ80(wPtr, wo.wcls, cfg.vocabSize * dim, q8BaseAddr + q8o.wcls)
 end.
 
+func _unwrapInt(res: Result) -> int:
+    case res
+        Result.Success(v): out v
+        Result.Failure(_): out 0
+    end
+end.
+
 func executeGeneration:
     in
         modelAddr:  int
         tokAddr:    int
         modelSize:  int
+        tokSize:    int
         steps:      int
         promptAddr: int
         useQ8:      int
         numWorkers: int
 
+    let rawPtr = modelAddr as ptr
+    var hdr = binaryReaderNew(rawPtr, modelSize)
     let
-        rawPtr = modelAddr as ptr
-        rawVocab = native_load of (i32)(rawPtr, 5)
+        dim         = _unwrapInt(hdr.readI32Le())
+        hiddenDim   = _unwrapInt(hdr.readI32Le())
+        layerCount  = _unwrapInt(hdr.readI32Le())
+        headCount   = _unwrapInt(hdr.readI32Le())
+        kvHeadCount = _unwrapInt(hdr.readI32Le())
+        rawVocab    = _unwrapInt(hdr.readI32Le())
+        seqLen      = _unwrapInt(hdr.readI32Le())
     var
         sharedWeights = 1
         vocabSize = rawVocab
@@ -92,14 +108,7 @@ func executeGeneration:
         vocabSize = 0 - rawVocab
     end
 
-    let
-        dim         = native_load of (i32)(rawPtr, 0)
-        hiddenDim   = native_load of (i32)(rawPtr, 1)
-        layerCount  = native_load of (i32)(rawPtr, 2)
-        headCount   = native_load of (i32)(rawPtr, 3)
-        kvHeadCount = native_load of (i32)(rawPtr, 4)
-        seqLen      = native_load of (i32)(rawPtr, 6)
-        cfg = ModelConfig(
+    let cfg = ModelConfig(
             dim:           dim,
             hiddenDim:     hiddenDim,
             layerCount:    layerCount,
@@ -167,18 +176,28 @@ func executeGeneration:
                                         tokBase = tokAddr
 
                                     let loadTimer = time.timer("load")
-                                    var wi = 0
-                                    when wi < nWeights loop
-                                        let u32 = native_load of (u32)(rawPtr, 7 + wi)
-                                        native_store of (i64)(wPtr, wi, f32BitsToF64Bits(u32))
-                                        wi = wi + 1
+                                    let decRes = decodeF32LeToF64(rawPtr, modelSize, 28, wPtr, nWeights, nWeights)
+                                    var decodedOk = true
+                                    case decRes
+                                        Result.Failure(msg):
+                                            print msg
+                                            decodedOk = false
+                                        Result.Success(_):
+                                            decodedOk = true
+                                    end
+                                    if !decodedOk do
+                                        mmapClose(tokMetaMap)
+                                        mmapClose(sMap)
+                                        mmapClose(q8Map)
+                                        mmapClose(wMap)
+                                        out 4
                                     end
                                     if useQ8 == 1 do
                                         packAllQ8Weights(&cfg, &wo, &q8o, wPtr, q8BaseAddr)
                                     end
                                     let loadMs = time.timerMs(loadTimer)
 
-                                    indexTokenizer(tokBase, tokMetaPtr, vocabSize)
+                                    indexTokenizer(tokBase, tokSize, tokMetaPtr, vocabSize)
 
                                     let
                                         promptTokPtr = (tokMetaMap.addr + vocabSize * 24) as ptr
@@ -288,7 +307,7 @@ func runLlama:
                     exitCode = 2
                 Success(tm):
                     var tokMap = tm
-                    exitCode = executeGeneration(modelMap.addr, tokMap.addr, modelSize, steps, promptAddr, useQ8, numWorkers)
+                    exitCode = executeGeneration(modelMap.addr, tokMap.addr, modelSize, tokSize, steps, promptAddr, useQ8, numWorkers)
                     mmapClose(tokMap)
             end
             mmapClose(modelMap)
