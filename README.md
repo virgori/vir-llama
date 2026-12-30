@@ -1,52 +1,54 @@
 # vir-llama
 
-**Pure [Vir](https://github.com/virgori/Vir-lang) CPU-only Llama-2 Transformer inference engine — zero LLVM, zero Python, zero PyTorch, zero manual `malloc`/`free`, powered by Vir's canonical `binary` & `os.mmap` standard library.**
+**Pure [Vir](https://github.com/virgori/Vir-lang) CPU-only Llama-2 Transformer inference engine — zero LLVM, zero Python, zero PyTorch, zero manual `malloc`/`free`, built Stdlib-First on Vir v4.0's `os.mmap`, `binary`, `math.tensor_q8_0`, and `thread.pool`.**
 
 [![Language: Vir v4.0](https://img.shields.io/badge/language-Vir%20v4.0-blueviolet)](https://github.com/virgori/Vir-lang)
-[![Compiler: virc 2026.2.193 (dev / unreleased)](https://img.shields.io/badge/virc-2026.2.193%20(unreleased%20dev)-yellow)](https://github.com/virgori/Vir-lang)
+[![Compiler: virc 2026.2.199 (dev / unreleased)](https://img.shields.io/badge/virc-2026.2.199%20(unreleased%20dev)-yellow)](https://github.com/virgori/Vir-lang)
 [![Zero LLVM](https://img.shields.io/badge/compiler-Zero--LLVM%20Self--Hosted-brightgreen)](https://github.com/virgori/Vir-lang)
-[![CPU Only](https://img.shields.io/badge/runtime-CPU--Only%20NEON%20SDOT-orange)](#benchmarks-apple-m2-cpu-only)
+[![CPU Only](https://img.shields.io/badge/runtime-CPU--Only%20NEON%20SDOT%20%2B%20FMA-orange)](#benchmarks-apple-m2-cpu-only)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 > **Compiler Version & Release Status Notice:**
-> - **Tested with:** `virc 2026.2.193 (self-hosted)` + Vir v4.0 `io.binary` / `binary` stdlib (`STLB-ISS-0098`) — an **unreleased internal development build** from the upcoming **Vir v4.0** compiler cycle (`v2026.3.0` / `v2027.1.0`, currently finishing pre-release verification).
-> - **Not yet publicly released:** Compiling from source requires `virc >= 2026.2.193` with the new `binary` stdlib once published at [virgori/Vir-lang](https://github.com/virgori/Vir-lang).
-> - **Try it today without compiling:** Download the prebuilt `vir_llama-macos-arm64` standalone executable (compiled with `virc 2026.2.193 -O3`) directly from [Releases (`v1.1.0`)](https://github.com/virgori/vir-llama/releases/tag/v1.1.0).
+> - **Compiled with:** `virc 2026.2.199 (self-hosted)` — an **unreleased internal development build** from the upcoming **Vir v4.0** compiler cycle (adding `native_load of (f32)`, `-O3` ARM64 NEON `f32x4` FMA auto-vectorization, and 4-row activation-reusing Q8_0 NEON `SDOT` microkernels).
+> - **Build from source today:** Release [`v1.2.0`](https://github.com/virgori/vir-llama/releases/tag/v1.2.0) bundles both the prebuilt `vir_llama-macos-arm64` binary **and** the matching **`virc-macos-arm64` (`2026.2.199`) compiler + `vir-stdlib-2026.2.199.tar.gz`** so anyone on Apple Silicon can recompile from source immediately via `--sysroot`.
 
-`vir-llama` runs real pretrained `llama2.c` checkpoints (such as Andrej Karpathy's [`stories15M.bin`](https://huggingface.co/karpathy/tinyllamas)) directly on CPU using a standalone native executable compiled by `virc 2026.2.193` in **~176 ms** (`579 KB` Mach-O binary, zero external ML libraries).
+`vir-llama` runs real pretrained `llama2.c` checkpoints (such as Andrej Karpathy's [`stories15M.bin`](https://huggingface.co/karpathy/tinyllamas)) directly on CPU using a standalone native executable compiled by `virc 2026.2.199` in **~192 ms** (`599 KB` Mach-O binary, zero external ML libraries).
 
 ---
 
 ## Architecture Highlights
 
-- **Zero-LLVM native codegen:** Compiled directly by [`virc`](https://github.com/virgori/Vir-lang) (a 6.4 MB self-hosted Vir compiler) straight to ARM64 / x86-64 machine code — no LLVM, no Clang, no Python, no ONNX Runtime.
-- **Idiomatic Vir v4.0 Stdlib-First Binary I/O:** Reads checkpoint headers (`stories15M.bin`), BPE vocabularies (`tokenizer.bin`), and bulk IEEE-754 `f32` weights through Vir's canonical `binary` (`io.binary`) library (`BinaryReader`, `decodeF32LeToF64`, `f32BitsToF64Bits`) and `os.mmap` — zero hand-rolled bit-parsing boilerplate and zero manual `malloc`/`free`.
-- **Exact FP64 parity mode (`f64`):** Produces **100% character-for-character identical output** (`477/477` chars) to `llama2.c` (`run.c`).
-- **Fast Q8_0 ARM64 NEON `SDOT` mode (`q8`):** Quantizes weights on load into `[f64 scale][32 × int8]` blocks (40 bytes/block) and executes 4-row-tiled dot products via Vir's hardware intrinsic `native_sdot_i8x32` (with automatic portable fallback on x86-64).
-- **Persistent generation-barrier worker pool:** `llama.cpp`-style spin-then-sleep pool (`src/q8_kernel.vri`) where the main thread executes slice 0 concurrently with background workers — zero per-layer allocations.
+- **Zero-LLVM native codegen:** Compiled directly by [`virc`](https://github.com/virgori/Vir-lang) (a 6.6 MB self-hosted Vir compiler) straight to ARM64 / x86-64 machine code — no LLVM, no Clang, no Python, no ONNX Runtime.
+- **100% Stdlib-First Vir v4.0:**
+  - **`os.mmap` + `binary` (`io.binary`):** Zero-copy `mmapReadOnly`, `mmapReader`, `BinaryReader`, `decodeF32LeToF64`, `f32BitsToF64Bits` — zero manual `malloc`/`free`.
+  - **`math.tensor_q8_0`:** Uses Vir's canonical 4-row activation-reusing ARM64 NEON `SDOT` kernel (`q80GemvSdotF32Rows`, 36-byte `[f32 scale][32 × int8]` blocks) with automatic portable fallback on x86-64.
+  - **`thread.pool` (`ThreadPool`):** Multi-core dynamic chunk-stealing dispatch using atomic `nextRow` cursors (eliminating Apple Silicon P-core / E-core straggler stalls).
+- **Zero-copy `f32` NEON FMA mode (`f32`):** Streams `stories15M.bin` directly from `mmapReadOnly` with **`load = 0 ms`** and `-O3` auto-vectorized ARM64 NEON `fmla v.4s` (`16 floats/iter`) — **100% character-exact parity** (`EXACT`) with `llama2.c` `run.c`.
+- **Fast Q8_0 4-row NEON `SDOT` mode (`q8`):** **100% character-exact parity** (`EXACT-Q8`) with `llama2.c` `runq.c` (`GS=32`), surpassing unmodified `runq.c` (`clang -O3` and `clang -O3 -ffast-math -mcpu=native`) on a single thread.
 
 ---
 
 ## Benchmarks (Apple M2, CPU-Only)
 
-Measured in one unified run via [`./scripts/benchmark.sh`](scripts/benchmark.sh) (**5 runs per configuration**, **128 tokens**, `stories15M.bin`, greedy decoding `temp=0.0`, prompt `"Once upon a time"`) on **Apple M2 (4 Performance + 4 Efficiency cores, macOS ARM64)** with `virc 2026.2.193` vs Apple Clang 21 (`llama2.c` `run.c`).
+Measured in one unified run via [`./scripts/benchmark.sh`](scripts/benchmark.sh) (**5 runs per configuration**, **128 tokens**, `stories15M.bin`, greedy decoding `temp=0.0`, prompt `"Once upon a time"`, `lowpowermode=0`) on **Apple M2 (4 Performance + 4 Efficiency cores, macOS ARM64)** with `virc 2026.2.199` vs Apple Clang 21 (`llama2.c` `run.c` & `runq.c`).
 
-To keep comparisons strictly apples-to-apples, **Unquantized Float** and **Quantized Q8_0** are reported in separate tables below.
+To keep comparisons strictly apples-to-apples, **Unquantized Float** and **Quantized Q8_0 (`GS=32`)** are reported in separate tables below.
 
 ### A. Unquantized Floating-Point (100% Exact Parity with `llama2.c` `run.c`)
 
 | Engine | Precision & Kernel | Threads | Median (`tok/s`) | Peak (`tok/s`) | Parity |
 |---|---|---:|---:|---:|---|
-| C (`llama2.c` `run.c` unmodified) | `clang -O3`, `f32` (1 accumulator, strict IEEE-754) | 1 | `123.54` | `124.02` | EXACT |
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, `f64` (4 accumulators, 8 B/weight) | 1 | **`168.14`** | `168.39` | **EXACT** |
-| C (`llama2.c` `run.c`, 4-way unroll) | `clang -O3`, `f32` (4 accumulators, 4 B/weight) | 1 | `274.89` | `276.09` | EXACT |
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, `f64` (4 accumulators + pool) | 4 | **`278.85`** | `296.29` | **EXACT** |
-| C (`llama2.c` `run.c`) | `clang -O3 -ffast-math` (NEON `f32x4` FMA) | 1 | `725.71` | `738.37` | EXACT |
+| C (`llama2.c` `run.c` unmodified) | `clang -O3`, `f32` (1 accumulator, strict IEEE-754) | 1 | `122.59` | `122.94` | `EXACT` |
+| Vir (`vir-llama`, zero-LLVM) | `virc 2026.2.199 -O3`, `f64` (4 accumulators) | 1 | `206.14` | `207.31` | `EXACT` |
+| C (`llama2.c` `run.c`, 4-way unroll) | `clang -O3`, `f32` (4 accumulators) | 1 | `274.89` | `276.69` | `EXACT` |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, zero-copy `f32` NEON `fmla v.4s`** | **1** | **`640.39`** | **`644.33`** | **`EXACT`** |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, zero-copy `f32` NEON + `ThreadPool`** | **8** | **`686.81`** | **`698.70`** | **`EXACT`** |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, zero-copy `f32` NEON + `ThreadPool`** | **4** | **`705.91`** | **`708.70`** | **`EXACT`** |
+| C (`llama2.c` `run.c`) | `clang -O3 -ffast-math` (NEON `f32x4` FMA) | 1 | `729.89` | `729.89` | `EXACT` |
 
 **Honest engineering breakdown (Float mode):**
-- `vir-llama` beats unmodified `run.c` under strict `clang -O3` (`168.1` vs `123.5 tok/s`) primarily because `vir-llama` uses 4 independent accumulators (`s0..s3`), whereas unmodified `run.c` uses a single accumulator that strict IEEE-754 `-O3` cannot reassociate.
-- Against a **fair 4-way unrolled C `-O3` baseline** (`274.9 tok/s`), single-threaded Vir (`168.1 tok/s`) is `~1.63×` slower — while streaming **2× the memory bandwidth** (`f64` 8 B/weight vs C's `f32` 4 B/weight) and compiling with **zero LLVM**.
-- Under `-O3 -ffast-math`, Clang auto-vectorizes `f32x4` NEON FMA (`725.7 tok/s`), which `virc` does not yet emit for scalar dot-product loops (tracked in `VIRC-ISS-0426`).
+- Zero-LLVM `vir-llama` (`f32`, 1T) jumped **3.8×** over `virc 2026.2.193` (`168.14` → **`640.39 tok/s`**), running **5.22× faster than unmodified `run.c` (`clang -O3`)**, **2.33× faster than 4-way unrolled C (`clang -O3`)**, and reaching **87.7% of Apple Clang `-O3 -ffast-math` (`729.89 tok/s`)** on 1 thread (**96.7%** at 4T: `705.91 tok/s`) — with **`load = 0 ms`** zero-copy mmap.
+- Remaining 1T gap vs Clang `-O3 -ffast-math` (`~12%`): `vir-llama` still executes non-matmul ops (RMSNorm, RoPE `pow`/`sin`/`cos`, Attention, SwiGLU) in `f64` and packs `x` from `f64` to `f32` before each GEMV.
 
 ### B. Quantized Q8_0 (`int8`, `GS = 32` — Apples-to-Apples vs `llama2.c` `runq.c`)
 
@@ -54,41 +56,41 @@ To keep comparisons strictly apples-to-apples, **Unquantized Float** and **Quant
 
 | Engine | Precision & Kernel | Threads | Median (`tok/s`) | Peak (`tok/s`) | Parity vs `runq.c` |
 |---|---|---:|---:|---:|---|
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` (4-row) | 1 | **`857.97`** | `947.37` | **`EXACT-Q8`** |
-| **Vir (`vir-llama`, zero-LLVM)** | `virc -O3`, Q8_0 NEON `SDOT` + barrier pool | 4 | **`1,008.38`** | `1,041.85` | **`EXACT-Q8`** |
-| C (`llama2.c` `runq.c` unmodified) | `clang -O3`, Q8_0 (`GS=32`) | 1 | `1,076.27` | `1,144.14` | `EXACT-Q8` (Ref) |
-| C (`llama2.c` `runq.c` unmodified) | `clang -O3 -ffast-math -mcpu=native` | 1 | `1,209.52` | `1,233.01` | `EXACT-Q8` |
-| C (`runq.c` + NEON `vdotq_s32` 4-row) | `clang -O3 -mcpu=native` (hand-tuned SIMD) | 1 | `1,867.65` | `1,984.38` | `q8-alt` |
+| C (`llama2.c` `runq.c` unmodified) | `clang -O3`, Q8_0 (`GS=32`) | 1 | `1,144.14` | `1,144.14` | `EXACT-Q8` (Ref) |
+| C (`llama2.c` `runq.c` unmodified) | `clang -O3 -ffast-math -mcpu=native` | 1 | `1,233.01` | `1,245.10` | `EXACT-Q8` |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, Q8_0 (36B) 4-row NEON `SDOT`** | **1** | **`1,285.53`** | **`1,314.77`** | **`EXACT-Q8`** |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, Q8_0 4-row `SDOT` + `ThreadPool`** | **8** | **`1,369.45`** | **`1,384.69`** | **`EXACT-Q8`** |
+| **Vir (`vir-llama`, zero-LLVM)** | **`virc 2026.2.199 -O3`, Q8_0 4-row `SDOT` + `ThreadPool`** | **4** | **`1,390.70`** | **`1,401.86`** | **`EXACT-Q8`** |
+| C (`runq.c` + NEON `vdotq_s32` 4-row) | `clang -O3 -mcpu=native` (hand-tuned SIMD) | 1 | `2,228.07` | `2,228.07` | `q8-alt` |
 
 **Honest engineering breakdown (Q8_0 mode):**
-- **100% Exact `runq.c` parity (`EXACT-Q8`):** Both 1T and 4T `vir-llama` Q8_0 modes produce **100% character-for-character identical output** to Karpathy's `runq.c` (`GS=32`).
-- **True apples-to-apples speed:** On 1 thread, zero-LLVM Vir (`858.0 tok/s`) reaches **~80% of unmodified `runq.c` (`clang -O3`, `1,076.3 tok/s`)** (`1.25×` gap), and is **`2.18×` slower** than hand-tuned C NEON `vdotq_s32` (`1,867.7 tok/s`).
-- **Why C `vdotq_s32` is ~2.18× faster on 1T:** Hand-tuned C loads activation registers (`x0`/`x1`) **once** and reuses them across all 4 rows, whereas Vir's 1-row `native_sdot_i8x32(w, x)` intrinsic reloads `x` 4 times per block; `runq.c` also stores `f32` scales (`36 B/block`) and runs RMSNorm/Attention/RoPE/SwiGLU in `f32` vs Vir's `f64` (`40 B/block`) — both tracked in `VIRC-ISS-0426`.
-- **Startup quantization cost:** Decoding `stories15M.bin` (`f32`) via `binary.decodeF32LeToF64` and quantizing 15.2M weights to Q8_0 takes ~`250 ms` once at startup (excluded from `tok/s`, matching `llama2.c`).
-- **Heterogeneous core scaling:** On Apple M2 (4 Performance + 4 Efficiency cores), `threads=4` saturates P-cores cleanly (`1,008 tok/s` median); static equal partitioning at `threads=8` waits on E-cores and regresses throughput.
+- **Zero-LLVM Vir beats unmodified `runq.c` on 1 single thread:** On 1T, `vir-llama` (`1,285.53 tok/s` median, `1,314.77` peak) beats both `runq.c` `clang -O3` (`1,144.14 tok/s`, **+12.4%**) and `runq.c` `clang -O3 -ffast-math -mcpu=native` (`1,233.01 tok/s`, **+4.3%**) with **100% character-identical `EXACT-Q8` output**.
+- **Heterogeneous Apple Silicon scaling fixed:** Switching from static equal partitioning to atomic dynamic chunk-stealing (`ThreadPool`) lifted `8T` from `401 tok/s` (`v1.1.0`) → **`1,369.45 tok/s`** (`+3.4×`), tracking `4T` (`1,390.70 tok/s`) without E-core stalls.
+- **Why hand-tuned C NEON `vdotq_s32` (`2,228 tok/s`, `q8-alt`) is still `1.73×` faster on 1T:** With 4-row SDOT making GEMV super fast (~25 ms across all 127 tokens for `wcls`), over half of `vir-llama`'s remaining runtime is spent in `f64` non-matmul layers (RoPE `pow`/`sin`/`cos`, Attention, RMSNorm, SwiGLU, and `f64` activation quantization), whereas `runq.c` executes every layer in `f32` (`powf`/`sinf`/`cosf`).
+- **Startup quantization cost:** Quantizing `stories15M.bin` directly from zero-copy `mmapReadOnly` `f32` into 36-byte Q8_0 blocks takes ~`230 ms` once at startup (excluded from `tok/s`, matching `llama2.c`).
 
 ---
 
 ## Live Sample Output
 
-**Exact `f64` mode (100% character-identical to `llama2.c` `run.c`):**
+**Zero-copy `f32` NEON FMA mode (100% character-identical to `llama2.c` `run.c`, `load=0 ms`):**
 
 ```text
-$ ./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f64 4
+$ ./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f32 4
 Once upon a time, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun! She thought it was so pretty.
 Lily wanted to play with the ball, but it was too high up in the sky. She tried to jump and reach it, but she couldn't. Then, she had an idea. She would use a stick to knock the ball down.
 Lily found a stick and tried to hit the ball. But the stick was too short. She tried again and again
-achieved tok/s: 278.850 (127 tokens in 455442 us, mode=f64_exact, threads=4, load=46 ms)
+achieved tok/s: 705.910 (127 tokens in 179909 us, mode=f32_neon_fma, threads=4, load=0 ms)
 ```
 
-**Fast `q8` mode (Q8_0 ARM64 NEON `SDOT`):**
+**Fast `q8` 4-row NEON `SDOT` mode (100% character-identical to `llama2.c` `runq.c`):**
 
 ```text
 $ ./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" q8 4
 Once upon a time, there was a little girl named Lily. She loved to play outside in the sunshine. One day, she saw a big, red ball in the sky. It was the sun! She thought it was so pretty.
 Lily's mommy came outside and said, "Lily, it's time to come inside. The sun is going to sleep now." Lily didn't want to go inside yet. She wanted to play with the ball.
 But then, Lily's mommy said, "Lily, it's time to come inside now. You
-achieved tok/s: 1037.390 (127 tokens in 122422 us, mode=q8_neon_sdot, threads=4, load=249 ms)
+achieved tok/s: 1390.700 (127 tokens in 91321 us, mode=q8_neon_sdot_4row, threads=4, load=231 ms)
 ```
 
 ---
@@ -97,35 +99,48 @@ achieved tok/s: 1037.390 (127 tokens in 122422 us, mode=q8_neon_sdot, threads=4,
 
 ### Option A — Run Prebuilt Binary (macOS ARM64, No Compiler Needed)
 
-Because `virc 2026.2.193` is an **unreleased development compiler** pending the upcoming Vir v4.0 official release, the fastest way to verify on Apple Silicon today is the prebuilt binary from [`v1.1.0`](https://github.com/virgori/vir-llama/releases/tag/v1.1.0):
+Download `vir_llama-macos-arm64` from [`v1.2.0`](https://github.com/virgori/vir-llama/releases/tag/v1.2.0):
 
 ```sh
 ./scripts/download_stories15m.sh
-curl -fLO https://github.com/virgori/vir-llama/releases/download/v1.1.0/vir_llama-macos-arm64
+curl -fLO https://github.com/virgori/vir-llama/releases/download/v1.2.0/vir_llama-macos-arm64
 chmod +x vir_llama-macos-arm64
+
+# Fast Q8_0 4-row NEON SDOT (100% EXACT-Q8 parity with runq.c)
 ./vir_llama-macos-arm64 models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" q8 4
+
+# Zero-copy f32 NEON FMA (100% EXACT parity with run.c, 0 ms load)
+./vir_llama-macos-arm64 models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f32 4
 ```
 
-### Option B — Build From Source (Requires Upcoming Vir v4.0 Compiler `>= 2026.2.193`)
+### Option B — Build From Source Using the Bundled `virc 2026.2.199` Compiler (macOS ARM64)
 
-- Requires **`virc >= 2026.2.193`** with canonical `binary` (`io.binary`) stdlib (official release upcoming at [virgori/Vir-lang](https://github.com/virgori/Vir-lang/releases)).
+Release [`v1.2.0`](https://github.com/virgori/vir-llama/releases/tag/v1.2.0) includes the exact self-hosted **`virc-macos-arm64` (`2026.2.199`)** compiler binary and **`vir-stdlib-2026.2.199.tar.gz`**:
 
 ```sh
 ./scripts/download_stories15m.sh
-virc -O3 src/main.vri -o vir_llama
 
-# Fast path: Q8_0 ARM64 NEON SDOT + 4-core worker pool
+# Download bundled virc 2026.2.199 + stdlib
+mkdir -p .virc-sysroot
+curl -fLO https://github.com/virgori/vir-llama/releases/download/v1.2.0/virc-macos-arm64
+curl -fLO https://github.com/virgori/vir-llama/releases/download/v1.2.0/vir-stdlib-2026.2.199.tar.gz
+chmod +x virc-macos-arm64
+tar -xzf vir-stdlib-2026.2.199.tar.gz -C .virc-sysroot
+
+# Compile vir-llama directly to native ARM64 machine code (~190 ms, zero LLVM!)
+./virc-macos-arm64 --sysroot .virc-sysroot -O3 src/main.vri -o vir_llama
+
 ./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" q8 4
-
-# Exact IEEE-754 FP64 parity mode (100% identical to llama2.c run.c)
-./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f64 4
+./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f32 4
 ```
 
 ### Reproduce the Full Benchmark vs `llama2.c`
 
 ```sh
-./scripts/benchmark.sh
+VIRC="./virc-macos-arm64 --sysroot .virc-sysroot" ./scripts/benchmark.sh
 ```
+
+*(Or with a locally installed `virc >= 2026.2.199`: `./scripts/benchmark.sh`.)*
 
 ---
 
@@ -134,11 +149,11 @@ virc -O3 src/main.vri -o vir_llama
 Test Vir's **first-class language primitives** (`arena:`, `tensor[f32; ...]`, `**` matmul, `><` hardware FMA, `quantize(..., bits: 8|4)`, and `infer:`) without downloading any checkpoint:
 
 ```sh
-virc -O3 examples/native_tensor_ai_cpu.vri -o native_tensor_ai_cpu
+./virc-macos-arm64 --sysroot .virc-sysroot -O3 examples/native_tensor_ai_cpu.vri -o native_tensor_ai_cpu
 ./native_tensor_ai_cpu
 ```
 
-Compiles in `~47 ms` into a `96 KB` standalone executable.
+Compiles in `~50 ms` into a `96 KB` standalone executable.
 
 ---
 
@@ -148,9 +163,9 @@ Compiles in `~47 ms` into a `96 KB` standalone executable.
 vir-llama/
 ├── module.list                      # Explicit Vir module registry
 ├── src/
-│   ├── main.vri                     # CLI runner, os.mmap + binary.BinaryReader / decodeF32LeToF64
-│   ├── model.vri                    # ModelConfig, Q8_0 / FP64 layout offsets
-│   ├── q8_kernel.vri                # Q8_0 quantizer, 4-row NEON SDOT GEMV, barrier pool
+│   ├── main.vri                     # CLI runner, os.mmap + binary + string + thread.pool
+│   ├── model.vri                    # ModelConfig, Q8_0 (36B) / FP32 / FP64 layout offsets
+│   ├── q8_kernel.vri                # Stdlib-First Q8_0 4-row SDOT, NEON f32 FMA & chunk-stealing
 │   ├── transformer.vri              # RMSNorm, RoPE, Multi-Head Attention, KV-Cache, SwiGLU
 │   └── tokenizer.vri                # Zero-copy SentencePiece BPE via binary.BinaryReader
 ├── examples/
@@ -160,20 +175,21 @@ vir-llama/
     └── benchmark.sh                 # Fair apples-to-apples Vir vs llama2.c benchmark harness
 ```
 
-### Q8_0 Block Format (`40 bytes / 32 weights`)
+### Q8_0 Compact Block Format (`36 bytes / 32 weights`)
 
 ```text
 ┌──────────────────────────┬────────────────────────────────────────┐
-│  f64 scale (8 bytes)     │  32 × signed int8 weights (32 bytes)   │
+│  f32 scale (4 bytes)     │  32 × signed int8 weights (32 bytes)   │
 └──────────────────────────┴────────────────────────────────────────┘
-         └─ dot product computed via `native_sdot_i8x32(w_blk+8, x_blk+8)`
+         └─ 4-row activation-reusing ARM64 NEON SDOT via
+            `math.tensor_q8_0.q80GemvSdotF32Rows`
 ```
 
 ---
 
 ## Related Projects
 
-- **[virgori/Vir-lang](https://github.com/virgori/Vir-lang)** — The Vir programming language, zero-LLVM self-hosted compiler (`virc`), native LSP (`vir-lsp`), canonical `io.binary` stdlib, and Lean 4 memory soundness proof.
+- **[virgori/Vir-lang](https://github.com/virgori/Vir-lang)** — The Vir programming language, zero-LLVM self-hosted compiler (`virc`), native LSP (`vir-lsp`), canonical `io.binary` & `math.tensor_q8_0` stdlib, and Lean 4 memory soundness proof.
 - **[karpathy/llama2.c](https://github.com/karpathy/llama2.c)** — Reference C implementation and `stories15M.bin` checkpoint format.
 
 ## License

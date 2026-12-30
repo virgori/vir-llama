@@ -14,7 +14,7 @@ fi
 
 mkdir -p build
 echo "Building vir-llama with $VIRC -O3..."
-"$VIRC" -O3 src/main.vri -o build/vir_llama
+$VIRC -O3 src/main.vri -o build/vir_llama
 
 if [ ! -f build/run.c ]; then
   curl -sSL -o build/run.c "https://raw.githubusercontent.com/karpathy/llama2.c/master/run.c"
@@ -236,20 +236,21 @@ float_configs = [
     ("C (run.c unmodified, clang -O3, f32, 1T)",       ["./build/run_c_o3", model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]),
     ("Vir (virc -O3, f64 exact, 1T)",                  ["./build/vir_llama", model, tok, steps, prompt, "f64", "1"]),
     ("C (run.c 4-way unroll, clang -O3, f32, 1T)",     ["./build/run_c_o3_unroll", model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]),
-    ("Vir (virc -O3, f64 exact, 4T)",                  ["./build/vir_llama", model, tok, steps, prompt, "f64", "4"]),
+    ("Vir (virc -O3, f32 NEON FMA, 1T)",               ["./build/vir_llama", model, tok, steps, prompt, "f32", "1"]),
     ("C (run.c, clang -O3 -ffast-math, f32, 1T)",      ["./build/run_c_fast", model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]),
+    ("Vir (virc -O3, f32 NEON FMA, 4T)",               ["./build/vir_llama", model, tok, steps, prompt, "f32", "4"]),
+    ("Vir (virc -O3, f32 NEON FMA, 8T)",               ["./build/vir_llama", model, tok, steps, prompt, "f32", "8"]),
 ]
 
 q8_configs = [
     ("C (runq.c unmodified, clang -O3, Q8_0, 1T)",     ["./build/runq_c_o3", q8_model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]),
     ("C (runq.c, clang -O3 -ffast-math, Q8_0, 1T)",    ["./build/runq_c_fast", q8_model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]),
+    ("Vir (virc -O3, Q8_0 4-row SDOT, 1T)",            ["./build/vir_llama", model, tok, steps, prompt, "q8", "1"]),
+    ("Vir (virc -O3, Q8_0 4-row SDOT, 4T)",            ["./build/vir_llama", model, tok, steps, prompt, "q8", "4"]),
+    ("Vir (virc -O3, Q8_0 4-row SDOT, 8T)",            ["./build/vir_llama", model, tok, steps, prompt, "q8", "8"]),
 ]
 if os.path.exists("build/runq_c_sdot"):
     q8_configs.append(("C (runq.c + NEON vdotq_s32 4-row, -O3, 1T)", ["./build/runq_c_sdot", q8_model, "-z", tok, "-t", "0.0", "-n", steps, "-i", prompt]))
-q8_configs.extend([
-    ("Vir (virc -O3, Q8_0 NEON SDOT, 1T)",             ["./build/vir_llama", model, tok, steps, prompt, "q8", "1"]),
-    ("Vir (virc -O3, Q8_0 NEON SDOT, 4T)",             ["./build/vir_llama", model, tok, steps, prompt, "q8", "4"]),
-])
 
 ref_f = None
 print("\n=== A. Unquantized Floating-Point (Apples-to-Apples Parity vs run.c) ===")
