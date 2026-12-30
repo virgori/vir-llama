@@ -2,7 +2,7 @@
  * examples/ai/vir_llama/transformer.vri — Llama-2 Forward Pass (f32 State for Q8_0 & FP32; f64 Exact)
  ##
 
-import sqrt, exp, sin, cos, pow from math
+import sqrt, exp, sin, cos, pow, sqrtF32, expF32, sinF32, cosF32, powF32 from math
 import q80QuantizeF32 from math.tensor_q8_0
 import ThreadPool from thread.pool
 import ModelConfig, WeightOffsets, Q8WeightOffsets, StateOffsets, q8BytesForElements from llama.model
@@ -24,7 +24,7 @@ func rmsNormF32:
         sumSquares = sumSquares + native_load of (f32)(state, inputOffset + j) * native_load of (f32)(state, inputOffset + j)
         j = j + 1
     end
-    let scale = 1.0 / sqrt(sumSquares / (size as f64) + 0.00001)
+    let scale = 1.0 / (sqrtF32((sumSquares / (size as f64) + 0.00001) as f32) as f64)
     j = 0
     when j < size loop
         let
@@ -81,7 +81,7 @@ func softmaxF32:
     var total: f64 = 0.0
     i = 0
     when i < size loop
-        let weight = exp(native_load of (f32)(buffer, offset + i) - maxValue)
+        let weight = expF32((native_load of (f32)(buffer, offset + i) - maxValue) as f32) as f64
         native_store of (f32)(buffer, offset + i, weight)
         total = total + weight
         i = i + 1
@@ -145,10 +145,10 @@ func applyRopeAndAttentionF32:
     when i < dim loop
         let
             headDim = i mod headSize
-            frequency = 1.0 / pow(10000.0, (headDim as f64) / (headSize as f64))
-            angle = (position as f64) * frequency
-            cosAngle = cos(angle)
-            sinAngle = sin(angle)
+            frequency = 1.0 / (powF32(10000.0 as f32, ((headDim as f64) / (headSize as f64)) as f32) as f64)
+            angle = ((position as f64) * frequency) as f32
+            cosAngle = cosF32(angle) as f64
+            sinAngle = sinF32(angle) as f64
             q0 = native_load of (f32)(state, offsets.query + i)
             q1 = native_load of (f32)(state, offsets.query + i + 1)
         native_store of (f32)(state, offsets.query + i, q0 * cosAngle - q1 * sinAngle)
@@ -334,7 +334,7 @@ func applySwigluF32:
     when i < hiddenDim loop
         let
             value = native_load of (f32)(state, firstOffset + i)
-            silu = value / (1.0 + exp(0.0 - value))
+            silu = value / (1.0 + (expF32((0.0 - value) as f32) as f64))
             gated = silu * native_load of (f32)(state, secondOffset + i)
         native_store of (f32)(state, firstOffset + i, gated)
         i = i + 1
