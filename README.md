@@ -3,11 +3,17 @@
 **Pure [Vir](https://github.com/virgori/Vir-lang) CPU-only Llama-2 Transformer inference engine — up to `1,002 tok/s` on Apple M2 with Q8_0 ARM64 NEON `SDOT`, zero LLVM, zero Python, zero PyTorch, and zero `malloc`/`free`.**
 
 [![Language: Vir v4.0](https://img.shields.io/badge/language-Vir%20v4.0-blueviolet)](https://github.com/virgori/Vir-lang)
+[![Compiler: virc 2026.2.192 (dev / unreleased)](https://img.shields.io/badge/virc-2026.2.192%20(unreleased%20dev)-yellow)](https://github.com/virgori/Vir-lang)
 [![Zero LLVM](https://img.shields.io/badge/compiler-Zero--LLVM%20Self--Hosted-brightgreen)](https://github.com/virgori/Vir-lang)
 [![CPU Only](https://img.shields.io/badge/runtime-CPU--Only%20NEON%20SDOT-orange)](#benchmarks-apple-m2-cpu-only)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-`vir-llama` runs real pretrained `llama2.c` checkpoints (such as Andrej Karpathy's [`stories15M.bin`](https://huggingface.co/karpathy/tinyllamas)) directly on CPU using a standalone native executable compiled by `virc` in **~145 ms** (`515 KB` Mach-O binary, no external ML libraries, no C runtime dependencies).
+> **Compiler Version & Release Status Notice:**
+> - **Tested with:** `virc 2026.2.192 (self-hosted)` — an **unreleased internal development build** from the upcoming **Vir v4.0** compiler cycle (`v2026.3.0` / `v2027.1.0`, currently finishing pre-release verification).
+> - **Not yet publicly released:** The latest public GitHub release of `Vir-lang` is still earlier than `2026.2.192`, so compiling from source requires `virc >= 2026.2.192` once the upcoming Vir v4.0 compiler release is published.
+> - **Try it today without compiling:** Download the prebuilt `vir_llama-macos-arm64` standalone executable (compiled with `virc 2026.2.192 -O3`) directly from [Releases (`v1.0.0`)](https://github.com/virgori/vir-llama/releases/tag/v1.0.0).
+
+`vir-llama` runs real pretrained `llama2.c` checkpoints (such as Andrej Karpathy's [`stories15M.bin`](https://huggingface.co/karpathy/tinyllamas)) directly on CPU using a standalone native executable compiled by `virc 2026.2.192` in **~145 ms** (`515 KB` Mach-O binary, no external ML libraries, no C runtime dependencies).
 
 ---
 
@@ -60,18 +66,23 @@ Lily found a stick and tried to hit the ball. But the stick was too short. She t
 
 ## Quickstart (30 Seconds)
 
-### Prerequisites
-- Install the [Vir compiler (`virc`)](https://github.com/virgori/Vir-lang/releases/latest) (macOS ARM64, Linux ARM64, or Linux x86-64).
+### Option A — Run Prebuilt Binary (macOS ARM64, No Compiler Needed)
 
-### 1. Download `stories15M.bin` and `tokenizer.bin`
+Because `virc 2026.2.192` is an **unreleased development compiler** pending the upcoming Vir v4.0 official release, the fastest way to verify on Apple Silicon today is the prebuilt binary from [`v1.0.0`](https://github.com/virgori/vir-llama/releases/tag/v1.0.0):
 
 ```sh
 ./scripts/download_stories15m.sh
+curl -fLO https://github.com/virgori/vir-llama/releases/download/v1.0.0/vir_llama-macos-arm64
+chmod +x vir_llama-macos-arm64
+./vir_llama-macos-arm64 models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" q8 4
 ```
 
-### 2. Compile & Run
+### Option B — Build From Source (Requires Upcoming Vir v4.0 Compiler `>= 2026.2.192`)
+
+- Requires **`virc >= 2026.2.192`** (internal dev build; official release upcoming at [virgori/Vir-lang](https://github.com/virgori/Vir-lang/releases)).
 
 ```sh
+./scripts/download_stories15m.sh
 virc -O3 src/main.vri -o vir_llama
 
 # Fast path: Q8_0 ARM64 NEON SDOT + 4-core worker pool
@@ -81,7 +92,7 @@ virc -O3 src/main.vri -o vir_llama
 ./vir_llama models/stories15M.bin models/tokenizer.bin 128 "Once upon a time" f64 4
 ```
 
-### 3. Reproduce the Full Benchmark vs `llama2.c`
+### Reproduce the Full Benchmark vs `llama2.c`
 
 ```sh
 ./scripts/benchmark.sh
